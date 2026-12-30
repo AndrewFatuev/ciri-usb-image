@@ -1,0 +1,5 @@
+dist/
+*.img
+*.part
+__pycache__/
+*.pyc
