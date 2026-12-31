@@ -148,9 +148,15 @@ Example:
 Flashing & booting on Ciri (ChromeOS Developer Mode):
   1. Write the image to a USB drive (replace /dev/sdX carefully!):
        sudo dd if=$OUTPUT of=/dev/sdX bs=4M status=progress oflag=sync
-  2. On Ciri in ChromeOS Developer Mode, open VT2 (Ctrl+Alt+Forward/F2) and run:
-       sudo crossystem dev_boot_usb=1 dev_boot_signed_only=0
-  3. Reboot with the USB drive attached and press Ctrl+U at the dev warning screen.
+  2. Enter ChromeOS Developer Mode & boot from USB:
+       a. Hold Power + Vol+ + Vol- for several seconds, then release after the ChromeOS welcome screen flashes and the screen goes black.
+       b. In recovery, select "Enable Developer Mode".
+       c. Select "Boot from internal disk".
+       d. Wait ~5 minutes for Developer Mode preparation to complete.
+       e. Select "Boot from internal disk" again.
+       f. On the ChromeOS welcome screen, select "Enable debugging features" and choose "Proceed".
+       g. Select "Boot from internal disk" again, set a root password or leave it empty, and press "Enable".
+       h. Reboot with the flashed USB drive inserted and select "Boot from external disk".
 EOF
 }
 
@@ -1149,9 +1155,15 @@ cat <<EOF
 Next steps to boot on Ciri (ChromeOS Developer Mode):
   1. Write the image to a USB drive (DOUBLE-CHECK the target device!):
        sudo dd if='$OUTPUT' of=/dev/sdX bs=4M status=progress oflag=sync
-  2. On Ciri in ChromeOS Developer Mode, open VT2 (Ctrl+Alt+Forward/F2), log in as chronos, and run:
-       sudo crossystem dev_boot_usb=1 dev_boot_signed_only=0
-  3. Reboot with the USB drive plugged in and press Ctrl+U at the developer warning screen.
+  2. Enter ChromeOS Developer Mode & boot from USB:
+       a. Hold Power + Vol+ + Vol- for several seconds, then release after the ChromeOS welcome screen flashes and the screen goes black.
+       b. In recovery, select "Enable Developer Mode".
+       c. Select "Boot from internal disk".
+       d. Wait ~5 minutes for Developer Mode preparation to complete.
+       e. Select "Boot from internal disk" again.
+       f. On the ChromeOS welcome screen, select "Enable debugging features" and choose "Proceed".
+       g. Select "Boot from internal disk" again, set a root password or leave it empty, and press "Enable".
+       h. Reboot with the flashed USB drive inserted and select "Boot from external disk".
 
 Default login credentials:
   Username: $USERNAME

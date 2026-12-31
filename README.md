@@ -39,15 +39,24 @@ Run `./build-usb-image.sh --help` for all options (`--output`, `--size`, `--suit
 
 ## Flashing & Booting on Ciri (ChromeOS Developer Mode)
 
-1. Flash the generated image to a USB drive (**double-check `/dev/sdX`!**):
-   ```sh
-   sudo dd if=dist/ciri-debian-trixie-gnome-YYYYMMDD_HHMMSS.img of=/dev/sdX bs=4M status=progress oflag=sync
-   ```
-2. On Ciri in ChromeOS Developer Mode, open VT2 (`Ctrl+Alt+Forward/F2`), log in as `chronos`, and enable unsigned USB boot:
-   ```sh
-   sudo crossystem dev_boot_usb=1 dev_boot_signed_only=0
-   ```
-3. Reboot with the USB drive attached and press `Ctrl+U` at the developer warning screen.
+### 1. Flash the USB Drive
+
+Write the generated image to a USB drive (**double-check `/dev/sdX`!**):
+
+```sh
+sudo dd if=dist/ciri-debian-trixie-gnome-YYYYMMDD_HHMMSS.img of=/dev/sdX bs=4M status=progress oflag=sync
+```
+
+### 2. Enter ChromeOS Developer Mode & Boot from USB
+
+1. Hold **Power + Vol+ + Vol-** for several seconds, then release after the ChromeOS welcome screen flashes and the screen goes black.
+2. In recovery, select **Enable Developer Mode**.
+3. Select **Boot from internal disk**.
+4. Wait ~5 minutes for Developer Mode preparation to complete.
+5. Select **Boot from internal disk** again.
+6. On the ChromeOS welcome screen, select **Enable debugging features** and choose **Proceed**.
+7. Select **Boot from internal disk** again, set a root password or leave it empty, and press **Enable**.
+8. Reboot with the flashed USB drive inserted and select **Boot from external disk**.
 
 Default login credentials: `ciri` / `ciri` (root account is locked; use `sudo`). The root partition auto-expands to fill the USB drive on first boot.
 
