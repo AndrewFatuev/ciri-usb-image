@@ -9,7 +9,12 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 BUILD_TIMESTAMP="$(date +%Y%m%d_%H%M%S)"
-OUTPUT="${OUTPUT:-$SCRIPT_DIR/dist/ciri-debian-trixie-gnome-${BUILD_TIMESTAMP}.img}"
+OUTPUT_EXPLICIT=0
+if [[ -n "${OUTPUT:-}" ]]; then
+	OUTPUT_EXPLICIT=1
+fi
+DEFAULT_OUTPUT="$SCRIPT_DIR/dist/ciri-debian-trixie-gnome-${BUILD_TIMESTAMP}.img"
+OUTPUT="${OUTPUT:-$DEFAULT_OUTPUT}"
 IMG_SIZE="8G"
 SUITE="trixie"
 MIRROR="https://deb.debian.org/debian"
@@ -30,6 +35,12 @@ USERNAME="ciri"
 PASSWORD="ciri"
 JOBS="$(nproc)"
 INSTALL_DEPS=0
+LUKS=0
+LUKS_PASSWORD="${LUKS_PASSWORD:-}"
+LUKS_PASSWORD_CLI=0
+LUKS_PASSWORD_FILE=""
+LUKS_MAPPER="cryptroot"
+LUKS_UUID=""
 
 # Depthcharge partition geometry (512-byte sectors)
 SECTOR_SIZE=512
@@ -62,6 +73,7 @@ FEDORA_DEPS=(
 	unzip
 	python3
 	rsync
+	cryptsetup
 )
 
 FW_FILES=(
@@ -85,6 +97,7 @@ WAVES_FILES=(
 # Runtime state for cleanup trap
 TMP_IMG=""
 LOOP_DEV=""
+LUKS_HOST_MAPPER=""
 MNT=""
 COPIED_QEMU=0
 
@@ -137,12 +150,16 @@ Options:
   --hostname NAME         System hostname (default: $HOSTNAME)
   --username USER         Default sudo user (default: $USERNAME)
   --password PASS         Default user password (default: $PASSWORD)
+  --luks                  Encrypt the root partition with LUKS2
+  --luks-password PASS    LUKS2 passphrase (implies --luks; env: LUKS_PASSWORD)
+  --luks-password-file P  Read LUKS2 passphrase from first line of file P (implies --luks)
   --jobs N                Parallel build jobs for kernel compile (default: $JOBS)
   --install-deps          Install missing Fedora host dependencies via dnf
   -h, --help              Show this help message and exit
 
 Example:
   sudo $0 --install-deps
+  sudo $0 --luks
   sudo MAINLINE_REPO=/path/to/ciri-mainline $0
 
 Flashing & booting on Ciri (ChromeOS Developer Mode):
@@ -196,6 +213,10 @@ cleanup() {
 		fi
 		rmdir "$MNT" 2>/dev/null || true
 	fi
+	if [[ -n "$LUKS_HOST_MAPPER" && -e "/dev/mapper/$LUKS_HOST_MAPPER" ]]; then
+		udevadm settle 2>/dev/null || true
+		cryptsetup close "$LUKS_HOST_MAPPER" 2>/dev/null || true
+	fi
 	if [[ -n "$LOOP_DEV" ]]; then
 		losetup -d "$LOOP_DEV" 2>/dev/null || true
 	fi
@@ -238,6 +259,9 @@ check_host_deps() {
 			missing_tools+=("$tool")
 		fi
 	done
+	if [[ "$LUKS" -eq 1 ]] && ! command -v cryptsetup >/dev/null 2>&1; then
+		missing_tools+=("cryptsetup")
+	fi
 
 	local missing_keys=0
 	if [[ ! -r "$VBOOT_KEYBLOCK" || ! -r "$VBOOT_SIGNPRIVATE" ]]; then
@@ -267,6 +291,9 @@ check_host_deps() {
 	for tool in aarch64-linux-gnu-gcc debootstrap dpkg-deb futility cgpt mkimage fdtget fdtput qemu-aarch64-static; do
 		command -v "$tool" >/dev/null 2>&1 || die "Required tool '$tool' is still missing."
 	done
+	if [[ "$LUKS" -eq 1 ]]; then
+		command -v cryptsetup >/dev/null 2>&1 || die "Required tool 'cryptsetup' is still missing."
+	fi
 	[[ -r "$VBOOT_KEYBLOCK" && -r "$VBOOT_SIGNPRIVATE" ]] || \
 		die "Missing vboot devkeys in /usr/share/vboot/devkeys/."
 }
@@ -311,7 +338,7 @@ while [[ $# -gt 0 ]]; do
 	case "$1" in
 		--output)
 			[[ $# -ge 2 ]] || die "--output requires a path"
-			OUTPUT="$2"; shift 2 ;;
+			OUTPUT="$2"; OUTPUT_EXPLICIT=1; shift 2 ;;
 		--size)
 			[[ $# -ge 2 ]] || die "--size requires a value (e.g. 8G)"
 			IMG_SIZE="$2"; shift 2 ;;
@@ -363,6 +390,14 @@ while [[ $# -gt 0 ]]; do
 		--password)
 			[[ $# -ge 2 ]] || die "--password requires a value"
 			PASSWORD="$2"; shift 2 ;;
+		--luks)
+			LUKS=1; shift ;;
+		--luks-password)
+			[[ $# -ge 2 ]] || die "--luks-password requires a value"
+			LUKS=1; LUKS_PASSWORD="$2"; LUKS_PASSWORD_CLI=1; shift 2 ;;
+		--luks-password-file)
+			[[ $# -ge 2 ]] || die "--luks-password-file requires a path"
+			LUKS=1; LUKS_PASSWORD_FILE="$2"; shift 2 ;;
 		--jobs)
 			[[ $# -ge 2 ]] || die "--jobs requires an integer"
 			JOBS="$2"; shift 2 ;;
@@ -381,6 +416,40 @@ if [[ "$(uname -m)" != "x86_64" ]]; then
 fi
 if [[ "${EUID}" -ne 0 ]]; then
 	die "This script must run as root (for debootstrap, loop mounts, and chroot). Run with: sudo $0 $*"
+fi
+
+if [[ "$LUKS_PASSWORD_CLI" -eq 1 && -n "$LUKS_PASSWORD_FILE" ]]; then
+	die "Specify only one of --luks-password or --luks-password-file."
+fi
+
+if [[ "$OUTPUT_EXPLICIT" -eq 0 ]]; then
+	if [[ "$LUKS" -eq 1 ]]; then
+		OUTPUT="$SCRIPT_DIR/dist/ciri-debian-trixie-gnome-luks-${BUILD_TIMESTAMP}.img"
+	else
+		OUTPUT="$DEFAULT_OUTPUT"
+	fi
+fi
+
+if [[ "$LUKS" -eq 1 ]]; then
+	if [[ -n "$LUKS_PASSWORD_FILE" ]]; then
+		[[ -r "$LUKS_PASSWORD_FILE" ]] || die "LUKS password file not readable: $LUKS_PASSWORD_FILE"
+		IFS= read -r LUKS_PASSWORD < "$LUKS_PASSWORD_FILE" || [[ -n "$LUKS_PASSWORD" ]]
+	elif [[ -z "$LUKS_PASSWORD" ]]; then
+		if [[ -t 0 ]]; then
+			read -r -s -p "Enter LUKS2 passphrase for root partition: " LUKS_PASSWORD
+			printf '\n'
+			read -r -s -p "Verify LUKS2 passphrase: " luks_password_confirm
+			printf '\n'
+			if [[ "$LUKS_PASSWORD" != "$luks_password_confirm" ]]; then
+				unset luks_password_confirm
+				die "LUKS2 passphrases do not match."
+			fi
+			unset luks_password_confirm
+		else
+			die "LUKS2 enabled (--luks) without a passphrase and stdin is not a TTY. Use --luks-password, --luks-password-file, or set LUKS_PASSWORD."
+		fi
+	fi
+	[[ -n "$LUKS_PASSWORD" ]] || die "LUKS2 passphrase must not be empty."
 fi
 
 TOTAL_SECTORS=$(parse_size_sectors "$IMG_SIZE")
@@ -531,6 +600,19 @@ shopt -u nullglob
 [[ "${#DTB_LIST[@]}" -gt 0 ]] || die "No mt8188-geralt-ciri-sku*.dtb files found in $KOUT/dtbs/"
 log "Kernel ready: $KREL (${#DTB_LIST[@]} Ciri SKU DTBs)"
 
+if [[ "$LUKS" -eq 1 ]]; then
+	[[ -r "$KOUT/config" ]] || die "Kernel config missing at $KOUT/config; cannot verify LUKS/dm-crypt support."
+	missing_kcfg=()
+	for opt in CONFIG_BLK_DEV_DM CONFIG_DM_CRYPT CONFIG_CRYPTO_XTS; do
+		if ! grep -qE "^${opt}=[ym]$" "$KOUT/config"; then
+			missing_kcfg+=("$opt")
+		fi
+	done
+	if [[ "${#missing_kcfg[@]}" -gt 0 ]]; then
+		die "Cached kernel at $KOUT lacks required LUKS options (${missing_kcfg[*]}). Rebuild the kernel without --skip-kernel-build."
+	fi
+fi
+
 # ---------------------------------------------------------------------------
 # Phase 4: Create GPT disk image with ChromeOS Depthcharge layout
 # ---------------------------------------------------------------------------
@@ -553,10 +635,39 @@ done
 [[ -b "${LOOP_DEV}p1" && -b "${LOOP_DEV}p2" ]] || die "Loop partition devices did not appear for $LOOP_DEV"
 
 ROOT_UUID=$(uuidgen)
-mkfs.ext4 -F -L ciri-root -U "$ROOT_UUID" "${LOOP_DEV}p2"
+if [[ "$LUKS" -eq 1 ]]; then
+	LUKS_UUID=$(uuidgen)
+	LUKS_HOST_MAPPER="ciri-crypt-$$"
+	log "Formatting ${LOOP_DEV}p2 as LUKS2 (UUID=$LUKS_UUID)"
+	printf '%s' "$LUKS_PASSWORD" | cryptsetup luksFormat \
+		--type luks2 \
+		--uuid "$LUKS_UUID" \
+		--label ciri-luks \
+		--cipher aes-xts-plain64 \
+		--key-size 512 \
+		--hash sha256 \
+		--pbkdf argon2id \
+		--pbkdf-memory 262144 \
+		--pbkdf-parallel 4 \
+		--pbkdf-force-iterations 4 \
+		--batch-mode \
+		--key-file - \
+		"${LOOP_DEV}p2"
+	printf '%s' "$LUKS_PASSWORD" | cryptsetup open \
+		--type luks2 \
+		--key-file - \
+		"${LOOP_DEV}p2" \
+		"$LUKS_HOST_MAPPER"
+	LUKS_PASSWORD=""
+	ROOT_DEV="/dev/mapper/$LUKS_HOST_MAPPER"
+else
+	ROOT_DEV="${LOOP_DEV}p2"
+fi
+
+mkfs.ext4 -F -L ciri-root -U "$ROOT_UUID" "$ROOT_DEV"
 
 MNT=$(mktemp -d -p "$WORKDIR/tmp" ciri-rootfs.XXXXXX)
-mount "${LOOP_DEV}p2" "$MNT"
+mount "$ROOT_DEV" "$MNT"
 
 # ---------------------------------------------------------------------------
 # Phase 5: Bootstrap Debian arm64 + minimal GNOME + kernel/firmware/config
@@ -578,10 +689,17 @@ deb $MIRROR ${SUITE}-updates main contrib non-free non-free-firmware
 deb https://security.debian.org/debian-security ${SUITE}-security main contrib non-free non-free-firmware
 EOF
 
-cat > "$MNT/etc/fstab" <<EOF
+if [[ "$LUKS" -eq 1 ]]; then
+	cat > "$MNT/etc/fstab" <<EOF
+# <file system>                         <mount point> <type> <options>          <dump> <pass>
+/dev/mapper/$LUKS_MAPPER                /             ext4   defaults,noatime   0      1
+EOF
+else
+	cat > "$MNT/etc/fstab" <<EOF
 # <file system>                         <mount point> <type> <options>          <dump> <pass>
 UUID=$ROOT_UUID                         /             ext4   defaults,noatime   0      1
 EOF
+fi
 
 printf '%s\n' "$HOSTNAME" > "$MNT/etc/hostname"
 cat > "$MNT/etc/hosts" <<EOF
@@ -613,8 +731,13 @@ mount --bind /sys "$MNT/sys"
 mount --bind /run "$MNT/run"
 
 log "Installing Debian packages (minimal GNOME + firmware + tools)"
+extra_pkgs=()
+if [[ "$LUKS" -eq 1 ]]; then
+	extra_pkgs+=(cryptsetup cryptsetup-initramfs dmsetup clevis clevis-luks clevis-tpm2 clevis-initramfs tpm2-tools)
+fi
 run_chroot apt-get update
 run_chroot apt-get install -y --no-install-recommends \
+	"${extra_pkgs[@]}" \
 	systemd-sysv \
 	systemd-timesyncd \
 	dbus \
@@ -633,6 +756,7 @@ run_chroot apt-get install -y --no-install-recommends \
 	e2fsprogs \
 	cloud-guest-utils \
 	util-linux \
+	rsync \
 	cgpt \
 	vboot-kernel-utils \
 	u-boot-tools \
@@ -667,9 +791,308 @@ run_chroot apt-get install -y --no-install-recommends \
 	xwayland \
 	fonts-noto-core
 
-# Optional convenience package (available in trixie)
-run_chroot apt-get install -y --no-install-recommends depthcharge-tools || \
-	warn "depthcharge-tools could not be installed; using built-in /usr/local/sbin/ciri-update-kpart."
+# depthcharge-tools is intentionally omitted: Debian trixie lacks a board
+# profile for google,ciri / mt8188-geralt, and its post-update.d hook fails
+# on every update-initramfs run. Use /usr/local/sbin/ciri-update-kpart instead.
+
+if [[ "$LUKS" -eq 1 ]]; then
+	log "Configuring /etc/crypttab, cryptsetup-initramfs, and Clevis TPM2 hooks"
+	cat > "$MNT/etc/crypttab" <<EOF
+# <target name> <source device>                         <key file> <options>
+$LUKS_MAPPER    UUID=$LUKS_UUID                         none       luks,discard,initramfs
+EOF
+	mkdir -p "$MNT/etc/cryptsetup-initramfs"
+	conf_hook="$MNT/etc/cryptsetup-initramfs/conf-hook"
+	if [[ -f "$conf_hook" ]] && grep -qE '^#?CRYPTSETUP=' "$conf_hook"; then
+		sed -i -E 's/^#?CRYPTSETUP=.*/CRYPTSETUP=y/' "$conf_hook"
+	else
+		printf '\nCRYPTSETUP=y\n' >> "$conf_hook"
+	fi
+
+	mkdir -p "$MNT/etc/initramfs-tools/conf.d" "$MNT/etc/initramfs-tools/hooks"
+	cat > "$MNT/etc/initramfs-tools/conf.d/clevis-no-net.conf" <<'EOF'
+# Offline TPM2 unlock only; prevent clevis-initramfs from waiting on DHCP/networking.
+IP=off
+EOF
+
+	mkdir -p "$MNT/usr/local/bin"
+	cat > "$MNT/usr/local/bin/clevis-pin-tpm2" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Custom Clevis TPM2 pin wrapper supporting ChromeOS Cr50/Ti50 persistent SRK
+# handles (e.g. 0x81000000) when ChromeOS owns the TPM owner hierarchy, while
+# falling back cleanly to the standard owner hierarchy on unowned TPMs.
+
+TMP=""
+cleanup() {
+	local rc=$?
+	set +e
+	if command -v tpm2_flushcontext >/dev/null 2>&1; then
+		tpm2_flushcontext -t >/dev/null 2>&1 || true
+	fi
+	if [[ -n "$TMP" && -d "$TMP" ]]; then
+		rm -rf "$TMP"
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+
+ensure_tcti() {
+	if [[ -n "${TPM2TOOLS_TCTI:-}" ]]; then
+		return 0
+	fi
+	local dev
+	for dev in /dev/tpmrm?; do
+		if [[ -e "$dev" ]]; then
+			if [[ ! -r "$dev" || ! -w "$dev" ]]; then
+				echo "The $dev device must be readable and writable!" >&2
+				exit 1
+			fi
+			export TPM2TOOLS_TCTI="device:$dev"
+			return 0
+		fi
+	done
+	echo "A TPM2 device with the in-kernel resource manager (/dev/tpmrm*) is needed!" >&2
+	exit 1
+}
+
+validate_safe_token() {
+	local name="$1" val="$2"
+	if [[ ! "$val" =~ ^[a-zA-Z0-9_,:-]+$ ]]; then
+		echo "Invalid TPM2 config value for '$name': $val" >&2
+		exit 1
+	fi
+}
+
+validate_handle() {
+	local val="$1"
+	if [[ ! "$val" =~ ^0x[0-9a-fA-F]+$ ]]; then
+		echo "Invalid TPM2 persistent handle: $val" >&2
+		exit 1
+	fi
+}
+
+cmd_encrypt() {
+	if [[ $# -eq 1 && "$1" == "--summary" ]]; then
+		echo "Encrypts using a TPM2.0 chip (supports persistent SRK handles)"
+		exit 0
+	fi
+	if [[ -t 0 ]]; then
+		echo "Usage: clevis encrypt tpm2 CONFIG < PLAINTEXT > JWE" >&2
+		exit 2
+	fi
+
+	local cfg="${*:-}"
+	[[ -n "$cfg" ]] || cfg='{}'
+	ensure_tcti
+
+	local hash key pcr_bank pcr_ids srk_handle
+	hash=$(jose fmt -j- -Og hash -Su- <<< "$cfg" 2>/dev/null || printf 'sha256')
+	key=$(jose fmt -j- -Og key -Su- <<< "$cfg" 2>/dev/null || printf 'ecc')
+	pcr_bank=$(jose fmt -j- -Og pcr_bank -Su- <<< "$cfg" 2>/dev/null || printf 'sha256')
+	pcr_ids=$(jose fmt -j- -Og pcr_ids -Su- <<< "$cfg" 2>/dev/null || true)
+	srk_handle=$(jose fmt -j- -Og srk_handle -Su- <<< "$cfg" 2>/dev/null || true)
+
+	validate_safe_token hash "$hash"
+	validate_safe_token key "$key"
+	validate_safe_token pcr_bank "$pcr_bank"
+	[[ -z "$pcr_ids" ]] || validate_safe_token pcr_ids "$pcr_ids"
+	[[ -z "$srk_handle" ]] || validate_handle "$srk_handle"
+
+	TMP=$(mktemp -d "${TMPDIR:-/tmp}/clevis-tpm2.XXXXXX")
+
+	local jwk
+	jwk=$(jose jwk gen -i '{"alg":"A256GCM"}')
+	printf '%s' "$jwk" > "$TMP/jwk.json"
+
+	local -a create_args
+	if [[ -n "$pcr_ids" ]]; then
+		tpm2_createpolicy -Q --policy-pcr -l "${pcr_bank}:${pcr_ids}" -L "$TMP/jwk.policy"
+		create_args=(-L "$TMP/jwk.policy" -a "fixedtpm|fixedparent|adminwithpolicy")
+	else
+		create_args=(-a "fixedtpm|fixedparent|userwithauth")
+	fi
+
+	local sealed=0
+	if [[ -n "$srk_handle" ]]; then
+		if printf '%s' "$jwk" | tpm2_create -Q -C "$srk_handle" "${create_args[@]}" -i - -u "$TMP/jwk.pub" -r "$TMP/jwk.priv"; then
+			sealed=1
+		else
+			echo "ERROR: Failed to seal key under persistent SRK handle $srk_handle." >&2
+			exit 1
+		fi
+		tpm2_flushcontext -t >/dev/null 2>&1 || true
+	else
+		if tpm2_createprimary -Q -C o -g "$hash" -G "$key" -c "$TMP/primary.context" 2>/dev/null; then
+			tpm2_flushcontext -t >/dev/null 2>&1 || true
+			if printf '%s' "$jwk" | tpm2_create -Q -C "$TMP/primary.context" "${create_args[@]}" -i - -u "$TMP/jwk.pub" -r "$TMP/jwk.priv"; then
+				sealed=1
+			fi
+			tpm2_flushcontext -t >/dev/null 2>&1 || true
+		fi
+
+		if [[ "$sealed" -eq 0 ]]; then
+			local -a raw_handles candidates
+			mapfile -t raw_handles < <(
+				tpm2_getcap handles-persistent 2>/dev/null | \
+					awk '{for (i = 1; i <= NF; i++) if ($i ~ /^0x[0-9a-fA-F]+$/) print $i}'
+			)
+			candidates=()
+			local pref h seen existing
+			for pref in 0x81000000 0x81000001; do
+				for h in "${raw_handles[@]:-}"; do
+					if [[ "${h,,}" == "${pref,,}" ]]; then
+						candidates+=("$h")
+						break
+					fi
+				done
+			done
+			for h in "${raw_handles[@]:-}"; do
+				[[ -n "$h" ]] || continue
+				seen=0
+				for existing in "${candidates[@]:-}"; do
+					if [[ "${existing,,}" == "${h,,}" ]]; then
+						seen=1
+						break
+					fi
+				done
+				[[ "$seen" -eq 0 ]] && candidates+=("$h")
+			done
+
+			for h in "${candidates[@]:-}"; do
+				[[ -n "$h" ]] || continue
+				if printf '%s' "$jwk" | tpm2_create -Q -C "$h" "${create_args[@]}" -i - -u "$TMP/jwk.pub" -r "$TMP/jwk.priv" 2>/dev/null; then
+					srk_handle="$h"
+					sealed=1
+					tpm2_flushcontext -t >/dev/null 2>&1 || true
+					break
+				fi
+				tpm2_flushcontext -t >/dev/null 2>&1 || true
+			done
+		fi
+	fi
+
+	if [[ "$sealed" -eq 0 ]]; then
+		echo "ERROR: Could not seal TPM2 key using owner hierarchy or any persistent SRK handle." >&2
+		exit 1
+	fi
+
+	local jwk_pub jwk_priv tpm2_fields
+	jwk_pub=$(jose b64 enc -I "$TMP/jwk.pub" | tr -d '\n')
+	jwk_priv=$(jose b64 enc -I "$TMP/jwk.priv" | tr -d '\n')
+
+	tpm2_fields="\"hash\":\"$hash\",\"key\":\"$key\",\"jwk_pub\":\"$jwk_pub\",\"jwk_priv\":\"$jwk_priv\""
+	if [[ -n "$pcr_ids" ]]; then
+		tpm2_fields+=",\"pcr_bank\":\"$pcr_bank\",\"pcr_ids\":\"$pcr_ids\""
+	fi
+	if [[ -n "$srk_handle" ]]; then
+		tpm2_fields+=",\"srk_handle\":\"$srk_handle\""
+	fi
+
+	printf '{"protected":{"alg":"dir","enc":"A256GCM","clevis":{"pin":"tpm2","tpm2":{%s}}}}' "$tpm2_fields" > "$TMP/jwe.tmpl"
+	jose jwe enc -i "$TMP/jwe.tmpl" -k "$TMP/jwk.json" -I- -c
+}
+
+cmd_decrypt() {
+	if [[ $# -eq 1 && "$1" == "--summary" ]]; then
+		exit 2
+	fi
+	if [[ -t 0 ]]; then
+		echo "Usage: clevis decrypt tpm2 < JWE > PLAINTEXT" >&2
+		exit 2
+	fi
+
+	ensure_tcti
+
+	local hdr jhd hash key jwk_pub jwk_priv pcr_ids pcr_bank srk_handle pcr_spec
+	IFS= read -r -d . hdr
+
+	jhd=$(jose b64 dec -i- <<< "$hdr") || {
+		echo "Error decoding JWE protected header!" >&2
+		exit 1
+	}
+
+	if [[ "$(jose fmt -j- -Og clevis -g pin -u- <<< "$jhd")" != "tpm2" ]]; then
+		echo "JWE pin mismatch!" >&2
+		exit 1
+	fi
+
+	hash=$(jose fmt -j- -Og clevis -g tpm2 -g hash -Su- <<< "$jhd")
+	key=$(jose fmt -j- -Og clevis -g tpm2 -g key -Su- <<< "$jhd")
+	jwk_pub=$(jose fmt -j- -Og clevis -g tpm2 -g jwk_pub -Su- <<< "$jhd")
+	jwk_priv=$(jose fmt -j- -Og clevis -g tpm2 -g jwk_priv -Su- <<< "$jhd")
+	pcr_ids=$(jose fmt -j- -Og clevis -g tpm2 -g pcr_ids -Su- <<< "$jhd" 2>/dev/null || true)
+	srk_handle=$(jose fmt -j- -Og clevis -g tpm2 -g srk_handle -Su- <<< "$jhd" 2>/dev/null || true)
+
+	pcr_spec=""
+	if [[ -n "$pcr_ids" ]]; then
+		pcr_bank=$(jose fmt -j- -Og clevis -g tpm2 -g pcr_bank -Su- <<< "$jhd")
+		pcr_spec="${pcr_bank}:${pcr_ids}"
+	fi
+	[[ -z "$srk_handle" ]] || validate_handle "$srk_handle"
+
+	TMP=$(mktemp -d "${TMPDIR:-/tmp}/clevis-tpm2.XXXXXX")
+	jose b64 dec -i- -O "$TMP/jwk.pub" <<< "$jwk_pub"
+	jose b64 dec -i- -O "$TMP/jwk.priv" <<< "$jwk_priv"
+
+	local parent
+	if [[ -n "$srk_handle" ]]; then
+		parent="$srk_handle"
+	else
+		tpm2_createprimary -Q -C o -g "$hash" -G "$key" -c "$TMP/primary.context"
+		tpm2_flushcontext -t >/dev/null 2>&1 || true
+		parent="$TMP/primary.context"
+	fi
+
+	tpm2_load -Q -C "$parent" -u "$TMP/jwk.pub" -r "$TMP/jwk.priv" -c "$TMP/load.context"
+	tpm2_flushcontext -t >/dev/null 2>&1 || true
+
+	local jwk
+	if [[ -n "$pcr_spec" ]]; then
+		jwk=$(tpm2_unseal -c "$TMP/load.context" -p "pcr:$pcr_spec")
+	else
+		jwk=$(tpm2_unseal -c "$TMP/load.context")
+	fi
+	tpm2_flushcontext -t >/dev/null 2>&1 || true
+
+	(printf '%s%s.' "$jwk" "$hdr"; /bin/cat) | jose jwe dec -k- -i-
+}
+
+mode="${1:-}"
+shift || true
+case "$mode" in
+	encrypt)
+		cmd_encrypt "$@" ;;
+	decrypt)
+		cmd_decrypt "$@" ;;
+	*)
+		echo "Usage: clevis-pin-tpm2 {encrypt|decrypt} [ARGS...]" >&2
+		exit 2 ;;
+esac
+EOF
+	chmod 755 "$MNT/usr/local/bin/clevis-pin-tpm2"
+
+	cat > "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti" <<'EOF'
+#!/bin/sh
+# Ensure the dlopen'd TPM2 device TCTI library and custom Clevis TPM2 pin
+# wrapper (persistent SRK handle support) are included in initramfs.
+PREREQ=""
+prereqs() { echo "$PREREQ"; }
+case "$1" in prereqs) prereqs; exit 0;; esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+for lib in /usr/lib/*/libtss2-tcti-device.so* /lib/*/libtss2-tcti-device.so*; do
+	[ -e "$lib" ] && copy_exec "$lib"
+done
+if [ -x /usr/local/bin/clevis-pin-tpm2 ]; then
+	copy_exec /usr/local/bin/clevis-pin-tpm2 /usr/bin/clevis-pin-tpm2
+fi
+exit 0
+EOF
+	chmod 755 "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti"
+fi
 
 # Configure locale
 sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' "$MNT/etc/locale.gen"
@@ -935,12 +1358,63 @@ ext4
 hid_himax
 EOF
 
+if [[ "$LUKS" -eq 1 ]]; then
+	cat >> "$MNT/etc/initramfs-tools/modules" <<'EOF'
+pwm-mtk-disp
+pwm_bl
+phy-mtk-mipi-dsi-drv
+panel-himax-hx83102
+phy-mtk-dp
+mtk_dp
+mediatek-drm
+dm_crypt
+xts
+aes_ce_blk
+algif_skcipher
+tpm_tis_i2c_cr50
+EOF
+fi
+
 log "Generating initramfs for $KREL"
 rm -f "$MNT/boot/initrd.img-$KREL"
 run_chroot update-initramfs -c -k "$KREL"
 initrd_list=$(run_chroot lsinitramfs "/boot/initrd.img-$KREL")
 if ! grep -q 'himax_i2chid_1002.bin' <<< "$initrd_list"; then
 	die "initramfs is missing himax_i2chid_1002.bin; check the ciri-himax-fw hook."
+fi
+
+if [[ "$LUKS" -eq 1 ]]; then
+	for req in \
+		'sbin/cryptsetup' \
+		'mediatek-drm\.ko' \
+		'panel-himax-hx83102\.ko' \
+		'pwm-mtk-disp\.ko' \
+		'pwm_bl\.ko' \
+		'phy-mtk-mipi-dsi-drv\.ko' \
+		'phy-mtk-dp\.ko' \
+		'mtk_dp\.ko' \
+		'clevis-decrypt-tpm2' \
+		'clevis-pin-tpm2' \
+		'tpm2_unseal' \
+		'libtss2-tcti-device\.so'; do
+		if ! grep -qE "$req" <<< "$initrd_list"; then
+			die "initramfs is missing '$req' required for LUKS2/Clevis TPM2 unlock on Ciri."
+		fi
+	done
+
+	rm -rf "$MNT/tmp/initrd-check"
+	run_chroot unmkinitramfs "/boot/initrd.img-$KREL" /tmp/initrd-check
+	crypttab_in_initrd=$(find "$MNT/tmp/initrd-check" -path '*/cryptroot/crypttab' -type f | head -n 1 || true)
+	if [[ -z "$crypttab_in_initrd" ]]; then
+		rm -rf "$MNT/tmp/initrd-check"
+		die "initramfs is missing cryptroot/crypttab."
+	fi
+	if ! grep -q "$LUKS_MAPPER" "$crypttab_in_initrd" || ! grep -q "UUID=$LUKS_UUID" "$crypttab_in_initrd"; then
+		cat "$crypttab_in_initrd" >&2
+		rm -rf "$MNT/tmp/initrd-check"
+		die "initramfs cryptroot/crypttab does not contain expected entry for $LUKS_MAPPER / UUID=$LUKS_UUID."
+	fi
+	rm -rf "$MNT/tmp/initrd-check"
 fi
 
 # Install first-boot rootfs auto-grow script and systemd unit
@@ -954,16 +1428,53 @@ case "$src" in
 	*) exit 0 ;;
 esac
 
-if echo "$src" | grep -qE 'p[0-9]+$'; then
-	disk=$(echo "$src" | sed -E 's/p[0-9]+$//')
-	part=$(echo "$src" | sed -E 's/.*p([0-9]+)$/\1/')
+crypt_name=""
+dev_type=$(lsblk -no TYPE "$src" 2>/dev/null | head -n 1 || true)
+if [ "$dev_type" = "crypt" ]; then
+	crypt_name=$(basename "$src")
+	part_dev=$(cryptsetup status "$crypt_name" | awk '$1 == "device:" {print $2; exit}')
+	if [ -z "$part_dev" ] || [ ! -b "$part_dev" ]; then
+		echo "ciri-grow-rootfs: could not resolve backing device for $src" >&2
+		exit 1
+	fi
 else
-	disk=$(echo "$src" | sed -E 's/[0-9]+$//')
-	part=$(echo "$src" | sed -E 's/.*[^0-9]([0-9]+)$/\1/')
+	part_dev="$src"
 fi
 
-echo "ciri-grow-rootfs: expanding partition $part on $disk ($src)"
-if growpart "$disk" "$part"; then
+if echo "$part_dev" | grep -qE 'p[0-9]+$'; then
+	disk=$(echo "$part_dev" | sed -E 's/p[0-9]+$//')
+	part=$(echo "$part_dev" | sed -E 's/.*p([0-9]+)$/\1/')
+else
+	disk=$(echo "$part_dev" | sed -E 's/[0-9]+$//')
+	part=$(echo "$part_dev" | sed -E 's/.*[^0-9]([0-9]+)$/\1/')
+fi
+
+echo "ciri-grow-rootfs: expanding partition $part on $disk ($part_dev)"
+grow_rc=0
+growpart "$disk" "$part" || grow_rc=$?
+if [ "$grow_rc" -ge 2 ]; then
+	exit "$grow_rc"
+fi
+
+if [ -n "$crypt_name" ]; then
+	part_sectors=$(blockdev --getsz "$part_dev")
+	dm_sectors=$(blockdev --getsz "$src")
+	luks_offset=$(cryptsetup status "$crypt_name" | awk '$1 == "offset:" {print $2; exit}')
+	if [ -z "$luks_offset" ]; then
+		luks_offset=32768
+	fi
+	target_sectors=$((part_sectors - luks_offset))
+	if [ "$dm_sectors" -lt "$target_sectors" ]; then
+		echo "ciri-grow-rootfs: resizing LUKS mapping $crypt_name"
+		cryptsetup resize --batch-mode "$crypt_name" </dev/null || true
+		dm_sectors=$(blockdev --getsz "$src")
+		if [ "$dm_sectors" -lt "$target_sectors" ]; then
+			echo "ciri-grow-rootfs: partition expanded; LUKS/ext4 expansion will complete automatically on next boot."
+			exit 0
+		fi
+	fi
+	resize2fs "$src"
+elif [ "$grow_rc" -eq 0 ]; then
 	resize2fs "$src"
 fi
 systemctl disable ciri-grow-rootfs.service || true
@@ -1014,8 +1525,17 @@ fi
 TARGET="${2:-$(blkid -t PARTUUID="$KERN_GUID" -o device | head -n 1)}"
 [[ -b "$TARGET" ]] || { echo "Kernel partition not found for PARTUUID=$KERN_GUID" >&2; exit 1; }
 
-ROOT_UUID=$(findmnt -n -o UUID /)
-[[ -n "$ROOT_UUID" ]] || { echo "Could not determine root filesystem UUID." >&2; exit 1; }
+ROOT_SRC=$(findmnt -n -o SOURCE /)
+ROOT_TYPE=$(lsblk -no TYPE "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+if [[ "$ROOT_TYPE" == "crypt" ]]; then
+	ROOT_ARG="root=$ROOT_SRC"
+	EXTRA_CMDLINE=" console=tty1"
+else
+	ROOT_UUID=$(findmnt -n -o UUID /)
+	[[ -n "$ROOT_UUID" ]] || { echo "Could not determine root filesystem UUID." >&2; exit 1; }
+	ROOT_ARG="root=UUID=$ROOT_UUID"
+	EXTRA_CMDLINE=""
+fi
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -1042,7 +1562,7 @@ if [[ "${#DTBS[@]}" -gt 1 ]]; then
 	fdtput -d "$TMP/depthcharge.fit" /configurations default
 fi
 
-printf 'kern_guid=%%U root=UUID=%s rootwait rw\n' "$ROOT_UUID" > "$TMP/cmdline.txt"
+printf 'kern_guid=%%U %s rootwait rw%s\n' "$ROOT_ARG" "$EXTRA_CMDLINE" > "$TMP/cmdline.txt"
 dd if=/dev/zero of="$TMP/empty.bin" bs=512 count=1 status=none
 
 futility vbutil_kernel \
@@ -1061,6 +1581,663 @@ dd if="$TMP/vmlinuz.kpart" of="$TARGET" bs=4M conv=fsync
 echo "Done. Reboot to use the updated kernel/initramfs."
 EOF
 chmod 755 "$MNT/usr/local/sbin/ciri-update-kpart"
+
+if [[ "$LUKS" -eq 1 ]]; then
+	cat > "$MNT/usr/local/sbin/ciri-enroll-tpm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+PCRS="0,1"
+SRK_HANDLE=""
+FORCE=0
+MODE="enroll"
+
+usage() {
+	cat <<USAGE
+Usage: sudo $0 [OPTIONS]
+
+Enroll, inspect, or remove a Clevis TPM2 auto-unlock binding on the
+LUKS2-encrypted root partition of this Ciri device.
+
+Options:
+  --pcrs LIST          Comma-separated SHA-256 PCR IDs to bind (default: 0,1)
+  --no-pcrs            Do not bind to any PCRs
+  --srk-handle HANDLE  Use a specific persistent SRK handle (e.g. 0x81000000)
+                       instead of auto-detecting
+  --force              Replace any existing tpm2 Clevis binding
+  --status             Show TPM2 device, persistent handles, PCR 0/1 values,
+                       and Clevis LUKS bindings
+  --unbind             Remove all existing tpm2 Clevis bindings and update KERN-A
+  -h, --help           Show this help message and exit
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--pcrs)
+			[[ $# -ge 2 ]] || { echo "--pcrs requires a comma-separated list" >&2; exit 1; }
+			PCRS="$2"; shift 2 ;;
+		--no-pcrs)
+			PCRS=""; shift ;;
+		--srk-handle)
+			[[ $# -ge 2 ]] || { echo "--srk-handle requires a hex handle (e.g. 0x81000000)" >&2; exit 1; }
+			SRK_HANDLE="$2"; shift 2 ;;
+		--force)
+			FORCE=1; shift ;;
+		--status)
+			MODE="status"; shift ;;
+		--unbind)
+			MODE="unbind"; shift ;;
+		-h|--help)
+			usage; exit 0 ;;
+		*)
+			echo "Unknown option: $1 (try --help)" >&2
+			exit 1 ;;
+	esac
+done
+
+if [[ "${EUID}" -ne 0 ]]; then
+	echo "This script must be run as root: sudo $0 $*" >&2
+	exit 1
+fi
+
+ROOT_SRC=$(findmnt -n -o SOURCE /)
+ROOT_TYPE=$(lsblk -no TYPE "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+if [[ "$ROOT_TYPE" != "crypt" ]]; then
+	echo "Root filesystem ($ROOT_SRC) is not a LUKS/dm-crypt device." >&2
+	exit 1
+fi
+
+CRYPT_NAME=$(basename "$ROOT_SRC")
+PART_DEV=$(cryptsetup status "$CRYPT_NAME" | awk '$1 == "device:" {print $2; exit}')
+if [[ -z "$PART_DEV" || ! -b "$PART_DEV" ]]; then
+	echo "Could not resolve backing block device for $ROOT_SRC." >&2
+	exit 1
+fi
+
+if [[ ! -e /dev/tpmrm0 ]]; then
+	modprobe tpm_tis_i2c_cr50 2>/dev/null || true
+	sleep 0.5
+fi
+if [[ ! -e /dev/tpmrm0 ]]; then
+	echo "TPM2 resource manager device /dev/tpmrm0 not found." >&2
+	echo "Ensure tpm_tis_i2c_cr50 is built in or loaded for this kernel." >&2
+	exit 1
+fi
+
+get_tpm2_slots() {
+	clevis luks list -d "$PART_DEV" 2>/dev/null | awk '$2 == "tpm2" {sub(/:$/, "", $1); print $1}'
+}
+
+unbind_all_tpm2() {
+	local slots slot
+	slots=$(get_tpm2_slots || true)
+	if [[ -z "$slots" ]]; then
+		echo "No existing tpm2 Clevis bindings found on $PART_DEV."
+		return 0
+	fi
+	for slot in $slots; do
+		echo "Removing Clevis tpm2 binding in slot $slot on $PART_DEV..."
+		clevis luks unbind -d "$PART_DEV" -s "$slot" -f
+	done
+}
+
+refresh_boot_image() {
+	local krel
+	krel=$(uname -r)
+	echo "Updating initramfs for $krel..."
+	update-initramfs -u -k "$krel"
+	echo "Repacking and flashing KERN-A via /usr/local/sbin/ciri-update-kpart..."
+	/usr/local/sbin/ciri-update-kpart "$krel"
+}
+
+if [[ "$MODE" == "status" ]]; then
+	echo "Root mapping: $ROOT_SRC -> $PART_DEV"
+	ls -l /dev/tpmrm0
+	if command -v tpm2_getcap >/dev/null 2>&1; then
+		echo ""
+		echo "Persistent TPM2 handles:"
+		tpm2_getcap handles-persistent || true
+	fi
+	if command -v tpm2_pcrread >/dev/null 2>&1; then
+		echo ""
+		echo "Current SHA-256 PCR 0,1:"
+		tpm2_pcrread sha256:0,1 || true
+	fi
+	echo ""
+	echo "Clevis bindings on $PART_DEV:"
+	clevis luks list -d "$PART_DEV" || echo "(none)"
+	exit 0
+fi
+
+if [[ "$MODE" == "unbind" ]]; then
+	unbind_all_tpm2
+	refresh_boot_image
+	echo "Done. Passphrase unlock remains active."
+	exit 0
+fi
+
+existing_slots=$(get_tpm2_slots || true)
+if [[ -n "$existing_slots" ]]; then
+	if [[ "$FORCE" -eq 0 ]]; then
+		echo "Existing Clevis tpm2 binding(s) found on $PART_DEV:" >&2
+		clevis luks list -d "$PART_DEV" >&2
+		echo "Run with --unbind to remove or --force to replace." >&2
+		exit 1
+	fi
+	unbind_all_tpm2
+fi
+
+cfg_parts=()
+if [[ -n "$PCRS" ]]; then
+	if [[ ! "$PCRS" =~ ^[0-9]+(,[0-9]+)*$ ]]; then
+		echo "Invalid --pcrs value '$PCRS'. Expected comma-separated integers (e.g. 0,1)." >&2
+		exit 1
+	fi
+	cfg_parts+=("\"pcr_bank\":\"sha256\"" "\"pcr_ids\":\"$PCRS\"")
+fi
+if [[ -n "$SRK_HANDLE" ]]; then
+	if [[ ! "$SRK_HANDLE" =~ ^0x[0-9a-fA-F]+$ ]]; then
+		echo "Invalid --srk-handle value '$SRK_HANDLE'. Expected hex handle (e.g. 0x81000000)." >&2
+		exit 1
+	fi
+	cfg_parts+=("\"srk_handle\":\"$SRK_HANDLE\"")
+fi
+if [[ "${#cfg_parts[@]}" -eq 0 ]]; then
+	CFG='{}'
+else
+	IFS=, CFG="{${cfg_parts[*]}}"
+	unset IFS
+fi
+
+echo "Binding $PART_DEV to TPM2 with config: $CFG"
+if ! clevis luks bind -d "$PART_DEV" tpm2 "$CFG"; then
+	cat >&2 <<'HINT'
+
+ERROR: Failed to bind LUKS root to TPM2.
+The /usr/local/bin/clevis-pin-tpm2 wrapper tried the owner hierarchy and any
+persistent SRK handles reported by the TPM. Run 'sudo ciri-enroll-tpm --status'
+to inspect /dev/tpmrm0 and persistent handles, or pass '--srk-handle 0x...'
+explicitly if needed.
+HINT
+	exit 1
+fi
+
+if [[ -z "$(get_tpm2_slots || true)" ]]; then
+	echo "ERROR: clevis luks bind exited cleanly, but no tpm2 binding appears in clevis luks list." >&2
+	exit 1
+fi
+
+refresh_boot_image
+echo "Done. TPM2 auto-unlock is enrolled on $PART_DEV; your recovery passphrase remains active as a fallback."
+EOF
+	chmod 755 "$MNT/usr/local/sbin/ciri-enroll-tpm"
+fi
+
+# Install live USB -> internal eMMC migration helper
+cat > "$MNT/usr/local/sbin/ciri-install-emmc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET="/dev/mmcblk0"
+USE_LUKS=""
+LUKS_PASSWORD=""
+LUKS_PASSWORD_CLI=0
+LUKS_PASSWORD_FILE=""
+LUKS_MAPPER="cryptroot"
+ASSUME_YES=0
+
+# Depthcharge partition geometry (512-byte sectors)
+SECTOR_SIZE=512
+KERN_START=8192        # 4 MiB offset
+KERN_SECTORS=262144    # 128 MiB (within MT8188 Depthcharge 512 MiB limit)
+ROOT_START=270336      # Immediately after KERN-A
+GPT_TAIL_SECTORS=34
+
+KEYBLOCK="/usr/share/vboot/devkeys/kernel.keyblock"
+SIGNPRIV="/usr/share/vboot/devkeys/kernel_data_key.vbprivk"
+
+# Runtime state for cleanup trap
+MNT=""
+TMP_FIT=""
+TARGET_MAPPER=""
+
+log() {
+	printf '\n==> %s\n' "$*"
+}
+
+die() {
+	printf 'ERROR: %s\n' "$*" >&2
+	exit 1
+}
+
+cleanup() {
+	local rc=$?
+	set +e
+	if [[ -n "$MNT" && -d "$MNT" ]]; then
+		local sub
+		for sub in run sys proc dev/pts dev; do
+			if mountpoint -q "$MNT/$sub"; then
+				umount "$MNT/$sub" || umount -l "$MNT/$sub"
+			fi
+		done
+		if mountpoint -q "$MNT"; then
+			sync
+			umount "$MNT" || umount -l "$MNT"
+		fi
+		rmdir "$MNT" 2>/dev/null || true
+	fi
+	if [[ -n "$TARGET_MAPPER" && -e "/dev/mapper/$TARGET_MAPPER" ]]; then
+		udevadm settle 2>/dev/null || true
+		cryptsetup close "$TARGET_MAPPER" 2>/dev/null || true
+	fi
+	if [[ -n "$TMP_FIT" && -d "$TMP_FIT" ]]; then
+		rm -rf "$TMP_FIT"
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+
+usage() {
+	cat <<USAGE
+Usage: sudo $0 [OPTIONS]
+
+Migrate the currently running Ciri Debian system from USB to the internal
+eMMC (or another target disk) with a fresh ChromeOS Depthcharge GPT layout,
+fresh UUIDs, and a newly packed/signed KERN-A partition.
+
+WARNING: Permanently erases ALL data (including ChromeOS) on the target disk!
+
+Options:
+  --target DEV              Target whole disk device (default: $TARGET)
+  --luks                    Encrypt ROOT-A with LUKS2 (default: match current /)
+  --no-luks                 Do not encrypt ROOT-A (default: match current /)
+  --luks-password PASS      LUKS2 passphrase (implies --luks)
+  --luks-password-file PATH Read LUKS2 passphrase from first line of file (implies --luks)
+  --yes                     Skip interactive confirmation prompt
+  -h, --help                Show this help message and exit
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--target)
+			[[ $# -ge 2 ]] || die "--target requires a block device path"
+			TARGET="$2"; shift 2 ;;
+		--luks)
+			[[ "$USE_LUKS" != "0" ]] || die "Specify only one of --luks or --no-luks."
+			USE_LUKS=1; shift ;;
+		--no-luks)
+			[[ "$USE_LUKS" != "1" ]] || die "Specify only one of --luks or --no-luks."
+			USE_LUKS=0; shift ;;
+		--luks-password)
+			[[ $# -ge 2 ]] || die "--luks-password requires a value"
+			[[ "$USE_LUKS" != "0" ]] || die "Cannot combine --no-luks with --luks-password."
+			USE_LUKS=1; LUKS_PASSWORD="$2"; LUKS_PASSWORD_CLI=1; shift 2 ;;
+		--luks-password-file)
+			[[ $# -ge 2 ]] || die "--luks-password-file requires a path"
+			[[ "$USE_LUKS" != "0" ]] || die "Cannot combine --no-luks with --luks-password-file."
+			USE_LUKS=1; LUKS_PASSWORD_FILE="$2"; shift 2 ;;
+		--yes)
+			ASSUME_YES=1; shift ;;
+		-h|--help)
+			usage; exit 0 ;;
+		*)
+			die "Unknown option: $1 (try --help)" ;;
+	esac
+done
+
+if [[ "${EUID}" -ne 0 ]]; then
+	die "This script must run as root: sudo $0 $*"
+fi
+
+if [[ "$LUKS_PASSWORD_CLI" -eq 1 && -n "$LUKS_PASSWORD_FILE" ]]; then
+	die "Specify only one of --luks-password or --luks-password-file."
+fi
+
+[[ -b "$TARGET" ]] || die "Target device does not exist or is not a block device: $TARGET"
+TARGET_REAL=$(realpath "$TARGET")
+[[ "$(lsblk -ndo TYPE "$TARGET_REAL" 2>/dev/null || true)" == "disk" ]] || \
+	die "Target must be a whole disk device (not a partition): $TARGET_REAL"
+
+# Auto-detect LUKS setting from currently booted root filesystem
+ROOT_SRC=$(findmnt -n -o SOURCE /)
+ROOT_TYPE=$(lsblk -no TYPE "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+if [[ -z "$USE_LUKS" ]]; then
+	if [[ "$ROOT_TYPE" == "crypt" ]]; then
+		USE_LUKS=1
+	else
+		USE_LUKS=0
+	fi
+fi
+
+# Resolve currently booted root disk and kernel partition disk to prevent self-wipe
+if [[ "$ROOT_TYPE" == "crypt" ]]; then
+	CUR_CRYPT_NAME=$(basename "$ROOT_SRC")
+	CUR_ROOT_PART=$(cryptsetup status "$CUR_CRYPT_NAME" | awk '$1 == "device:" {print $2; exit}')
+else
+	CUR_ROOT_PART="$ROOT_SRC"
+fi
+CUR_ROOT_PK=$(lsblk -ndo PKNAME "$CUR_ROOT_PART" 2>/dev/null || true)
+if [[ -n "$CUR_ROOT_PK" ]]; then
+	CUR_ROOT_DISK=$(realpath "/dev/$CUR_ROOT_PK")
+	if [[ "$TARGET_REAL" == "$CUR_ROOT_DISK" ]]; then
+		die "Refusing to overwrite currently booted root disk: $TARGET_REAL"
+	fi
+fi
+
+KERN_GUID=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^kern_guid=//p' | head -n 1 || true)
+if [[ -n "$KERN_GUID" ]]; then
+	CUR_KERN_PART=$(blkid -t PARTUUID="$KERN_GUID" -o device 2>/dev/null | head -n 1 || true)
+	if [[ -n "$CUR_KERN_PART" ]]; then
+		CUR_KERN_PK=$(lsblk -ndo PKNAME "$CUR_KERN_PART" 2>/dev/null || true)
+		if [[ -n "$CUR_KERN_PK" && "$TARGET_REAL" == "$(realpath "/dev/$CUR_KERN_PK")" ]]; then
+			die "Refusing to overwrite currently booted kernel disk: $TARGET_REAL"
+		fi
+	fi
+fi
+
+# Refuse if any partition on the target disk is currently mounted
+if lsblk -nr -o MOUNTPOINTS "$TARGET_REAL" 2>/dev/null | grep -q '[^[:space:]]'; then
+	die "One or more partitions on $TARGET_REAL are currently mounted. Unmount them first."
+fi
+
+# Verify required host tools
+REQ_TOOLS=(cgpt partprobe rsync mkfs.ext4 e2fsck mkimage fdtget fdtput lz4 futility update-initramfs unmkinitramfs)
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	REQ_TOOLS+=(cryptsetup)
+fi
+missing_tools=()
+for tool in "${REQ_TOOLS[@]}"; do
+	command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+done
+if [[ "${#missing_tools[@]}" -gt 0 ]]; then
+	die "Missing required tools: ${missing_tools[*]}"
+fi
+
+# Verify kernel, DTBs, and signing keys
+KREL=$(uname -r)
+VMLINUZ="/boot/vmlinuz-$KREL"
+DTB_DIR="/usr/lib/linux-image-$KREL/mediatek"
+[[ -f "$VMLINUZ" ]] || die "Missing kernel image: $VMLINUZ"
+[[ -r "$KEYBLOCK" && -r "$SIGNPRIV" ]] || die "Missing vboot devkeys in /usr/share/vboot/devkeys/"
+shopt -s nullglob
+DTBS=("$DTB_DIR"/mt8188-geralt-ciri-sku*.dtb)
+shopt -u nullglob
+[[ "${#DTBS[@]}" -gt 0 ]] || die "No Ciri DTBs found in $DTB_DIR"
+
+# Validate target disk capacity
+TOTAL_SECTORS=$(blockdev --getsz "$TARGET_REAL")
+MIN_SECTORS=$((8 * 1024 * 1024 * 1024 / SECTOR_SIZE))
+if [[ "$TOTAL_SECTORS" -lt "$MIN_SECTORS" ]]; then
+	die "Target disk $TARGET_REAL is too small ($((TOTAL_SECTORS * SECTOR_SIZE / 1024 / 1024)) MiB; need at least 8192 MiB)."
+fi
+ROOT_SECTORS=$((TOTAL_SECTORS - ROOT_START - GPT_TAIL_SECTORS))
+if [[ "$ROOT_SECTORS" -lt $((4 * 1024 * 1024 * 1024 / SECTOR_SIZE)) ]]; then
+	die "Computed ROOT-A size is too small on $TARGET_REAL."
+fi
+
+# Resolve LUKS passphrase before destructive actions
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	if [[ -n "$LUKS_PASSWORD_FILE" ]]; then
+		[[ -r "$LUKS_PASSWORD_FILE" ]] || die "LUKS password file not readable: $LUKS_PASSWORD_FILE"
+		IFS= read -r LUKS_PASSWORD < "$LUKS_PASSWORD_FILE" || [[ -n "$LUKS_PASSWORD" ]]
+	elif [[ -z "$LUKS_PASSWORD" ]]; then
+		if [[ -t 0 ]]; then
+			read -r -s -p "Enter new LUKS2 passphrase for $TARGET_REAL: " LUKS_PASSWORD
+			printf '\n'
+			read -r -s -p "Verify new LUKS2 passphrase: " luks_confirm
+			printf '\n'
+			if [[ "$LUKS_PASSWORD" != "$luks_confirm" ]]; then
+				unset luks_confirm
+				die "LUKS2 passphrases do not match."
+			fi
+			unset luks_confirm
+		else
+			die "LUKS2 enabled without a passphrase and stdin is not a TTY. Use --luks-password or --luks-password-file."
+		fi
+	fi
+	[[ -n "$LUKS_PASSWORD" ]] || die "LUKS2 passphrase must not be empty."
+fi
+
+TARGET_DESC=$(lsblk -ndo SIZE,MODEL "$TARGET_REAL" 2>/dev/null || true)
+MODE_DESC="unencrypted ext4"
+[[ "$USE_LUKS" -eq 1 ]] && MODE_DESC="LUKS2-encrypted ext4"
+
+if [[ "$ASSUME_YES" -eq 0 ]]; then
+	printf '\nAbout to install Debian Ciri (%s) onto:\n' "$MODE_DESC"
+	printf '  Target disk: %s (%s)\n' "$TARGET_REAL" "${TARGET_DESC:-unknown}"
+	printf '  Kernel:      %s (%d Ciri SKU DTBs)\n' "$KREL" "${#DTBS[@]}"
+	printf '\nWARNING: ALL DATA ON %s (including ChromeOS) WILL BE PERMANENTLY ERASED!\n' "$TARGET_REAL"
+	read -r -p "Type YES to continue: " confirm
+	if [[ "$confirm" != "YES" ]]; then
+		die "Aborted by user."
+	fi
+fi
+
+# Partition target disk with ChromeOS Depthcharge GPT layout
+log "Partitioning $TARGET_REAL with Depthcharge GPT layout"
+wipefs -a "$TARGET_REAL" >/dev/null 2>&1 || true
+cgpt create "$TARGET_REAL"
+cgpt boot -p "$TARGET_REAL"
+cgpt add -i 1 -t kernel -b "$KERN_START" -s "$KERN_SECTORS" -l KERN-A -S 1 -T 5 -P 10 "$TARGET_REAL"
+cgpt add -i 2 -t data -b "$ROOT_START" -s "$ROOT_SECTORS" -l ROOT-A "$TARGET_REAL"
+partprobe "$TARGET_REAL" 2>/dev/null || true
+udevadm settle 2>/dev/null || true
+
+if [[ "$TARGET_REAL" =~ [0-9]$ ]]; then
+	PART_KERN="${TARGET_REAL}p1"
+	PART_ROOT="${TARGET_REAL}p2"
+else
+	PART_KERN="${TARGET_REAL}1"
+	PART_ROOT="${TARGET_REAL}2"
+fi
+
+for _ in $(seq 1 25); do
+	[[ -b "$PART_KERN" && -b "$PART_ROOT" ]] && break
+	sleep 0.2
+done
+[[ -b "$PART_KERN" && -b "$PART_ROOT" ]] || die "Partition devices $PART_KERN / $PART_ROOT did not appear."
+
+# Format ROOT-A with fresh UUIDs so USB remains usable without UUID conflicts
+ROOT_UUID=$(cat /proc/sys/kernel/random/uuid)
+LUKS_UUID=""
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	LUKS_UUID=$(cat /proc/sys/kernel/random/uuid)
+	TARGET_MAPPER="ciri-emmc-crypt-$$"
+	log "Formatting $PART_ROOT as LUKS2 (UUID=$LUKS_UUID)"
+	printf '%s' "$LUKS_PASSWORD" | cryptsetup luksFormat \
+		--type luks2 \
+		--uuid "$LUKS_UUID" \
+		--label ciri-luks \
+		--cipher aes-xts-plain64 \
+		--key-size 512 \
+		--hash sha256 \
+		--pbkdf argon2id \
+		--pbkdf-memory 262144 \
+		--pbkdf-parallel 4 \
+		--pbkdf-force-iterations 4 \
+		--batch-mode \
+		--key-file - \
+		"$PART_ROOT"
+	printf '%s' "$LUKS_PASSWORD" | cryptsetup open \
+		--type luks2 \
+		--key-file - \
+		"$PART_ROOT" \
+		"$TARGET_MAPPER"
+	LUKS_PASSWORD=""
+	ROOT_DEV="/dev/mapper/$TARGET_MAPPER"
+else
+	ROOT_DEV="$PART_ROOT"
+fi
+
+log "Creating ext4 filesystem on $ROOT_DEV (UUID=$ROOT_UUID)"
+mkfs.ext4 -F -L ciri-root -U "$ROOT_UUID" "$ROOT_DEV"
+
+MNT=$(mktemp -d /tmp/ciri-emmc-root.XXXXXX)
+mount "$ROOT_DEV" "$MNT"
+
+log "Copying live system to $TARGET_REAL (this may take a few minutes)"
+rsync -aAXH --info=progress2 --one-file-system \
+	--exclude='/dev/*' \
+	--exclude='/proc/*' \
+	--exclude='/sys/*' \
+	--exclude='/tmp/*' \
+	--exclude='/run/*' \
+	--exclude='/mnt/*' \
+	--exclude='/media/*' \
+	--exclude='/lost+found' \
+	/ "$MNT/"
+
+mkdir -p "$MNT"/{dev,proc,sys,tmp,run,mnt,media}
+chmod 1777 "$MNT/tmp"
+
+# Update /etc/fstab root entry
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	NEW_ROOT_SPEC="/dev/mapper/$LUKS_MAPPER"
+else
+	NEW_ROOT_SPEC="UUID=$ROOT_UUID"
+fi
+awk -v spec="$NEW_ROOT_SPEC" '
+	/^[[:space:]]*#/ || NF < 2 { print; next }
+	$2 == "/" { $1 = spec; found = 1; print; next }
+	{ print }
+	END { if (!found) print spec " / ext4 defaults,noatime 0 1" }
+' "$MNT/etc/fstab" > "$MNT/etc/fstab.new"
+mv "$MNT/etc/fstab.new" "$MNT/etc/fstab"
+
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	log "Updating /etc/crypttab on target rootfs"
+	cat > "$MNT/etc/crypttab" <<CRYPTTAB
+# <target name> <source device>                         <key file> <options>
+$LUKS_MAPPER    UUID=$LUKS_UUID                         none       luks,discard,initramfs
+CRYPTTAB
+	mkdir -p "$MNT/etc/cryptsetup-initramfs"
+	conf_hook="$MNT/etc/cryptsetup-initramfs/conf-hook"
+	if [[ -f "$conf_hook" ]] && grep -qE '^#?CRYPTSETUP=' "$conf_hook"; then
+		sed -i -E 's/^#?CRYPTSETUP=.*/CRYPTSETUP=y/' "$conf_hook"
+	else
+		printf '\nCRYPTSETUP=y\n' >> "$conf_hook"
+	fi
+fi
+
+# ROOT-A already spans the full target disk; disable first-boot grow unit
+rm -f "$MNT/etc/systemd/system/multi-user.target.wants/ciri-grow-rootfs.service"
+
+# Rebuild initramfs inside target chroot
+log "Updating initramfs for $KREL on target"
+mount --bind /dev "$MNT/dev"
+mount --bind /dev/pts "$MNT/dev/pts"
+mount --bind /proc "$MNT/proc"
+mount --bind /sys "$MNT/sys"
+mount --bind /run "$MNT/run"
+
+chroot "$MNT" /usr/bin/env -i \
+	HOME=/root \
+	PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	LC_ALL=C.UTF-8 \
+	update-initramfs -u -k "$KREL"
+
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	rm -rf "$MNT/tmp/initrd-check"
+	chroot "$MNT" /usr/bin/env -i \
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		unmkinitramfs "/boot/initrd.img-$KREL" /tmp/initrd-check
+	crypttab_in_initrd=$(find "$MNT/tmp/initrd-check" -path '*/cryptroot/crypttab' -type f | head -n 1 || true)
+	if [[ -z "$crypttab_in_initrd" ]] || ! grep -q "UUID=$LUKS_UUID" "$crypttab_in_initrd"; then
+		rm -rf "$MNT/tmp/initrd-check"
+		die "Target initramfs cryptroot/crypttab does not contain UUID=$LUKS_UUID."
+	fi
+	rm -rf "$MNT/tmp/initrd-check"
+fi
+
+# Pack and sign Depthcharge FIT kernel image and flash to KERN-A
+log "Packing and signing Depthcharge FIT image for $PART_KERN"
+TMP_FIT=$(mktemp -d /tmp/ciri-emmc-fit.XXXXXX)
+lz4 -z -9 -f "$VMLINUZ" "$TMP_FIT/Image.lz4"
+dtb_args=()
+for dtb in "${DTBS[@]}"; do
+	dtb_args+=(-b "$dtb")
+done
+
+mkimage -f auto -A arm64 -T kernel -O linux -C lz4 \
+	-n "Debian Ciri ($KREL)" \
+	-i "$MNT/boot/initrd.img-$KREL" \
+	"${dtb_args[@]}" \
+	-d "$TMP_FIT/Image.lz4" \
+	"$TMP_FIT/depthcharge.fit"
+
+for node in $(fdtget -l "$TMP_FIT/depthcharge.fit" /images); do
+	if [[ "$(fdtget "$TMP_FIT/depthcharge.fit" "/images/$node" type 2>/dev/null || true)" == "kernel" ]]; then
+		fdtput -t s "$TMP_FIT/depthcharge.fit" "/images/$node" type kernel_noload
+	fi
+done
+if [[ "${#DTBS[@]}" -gt 1 ]]; then
+	fdtput -d "$TMP_FIT/depthcharge.fit" /configurations default
+fi
+
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	printf 'kern_guid=%%U root=/dev/mapper/%s rootwait rw console=tty1\n' "$LUKS_MAPPER" > "$TMP_FIT/cmdline.txt"
+else
+	printf 'kern_guid=%%U root=UUID=%s rootwait rw\n' "$ROOT_UUID" > "$TMP_FIT/cmdline.txt"
+fi
+dd if=/dev/zero of="$TMP_FIT/empty.bin" bs=512 count=1 status=none
+
+futility vbutil_kernel \
+	--pack "$TMP_FIT/vmlinuz.kpart" \
+	--version 1 \
+	--arch aarch64 \
+	--vmlinuz "$TMP_FIT/depthcharge.fit" \
+	--config "$TMP_FIT/cmdline.txt" \
+	--bootloader "$TMP_FIT/empty.bin" \
+	--keyblock "$KEYBLOCK" \
+	--signprivate "$SIGNPRIV"
+
+futility vbutil_kernel --verify "$TMP_FIT/vmlinuz.kpart"
+
+kpart_bytes=$(stat -c %s "$TMP_FIT/vmlinuz.kpart")
+kern_max_bytes=$((KERN_SECTORS * SECTOR_SIZE))
+if [[ "$kpart_bytes" -gt "$kern_max_bytes" ]]; then
+	die "Signed kernel image ($kpart_bytes bytes) exceeds KERN-A size ($kern_max_bytes bytes)."
+fi
+
+log "Flashing signed kernel image to $PART_KERN"
+dd if="$TMP_FIT/vmlinuz.kpart" of="$PART_KERN" bs=4M conv=fsync
+
+# Unmount, fsck, and close target mapping cleanly
+for sub in run sys proc dev/pts dev; do
+	mountpoint -q "$MNT/$sub" && umount "$MNT/$sub"
+done
+sync
+umount "$MNT"
+rmdir "$MNT"
+MNT=""
+
+e2fsck -f -p "$ROOT_DEV" || true
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	udevadm settle 2>/dev/null || true
+	cryptsetup close "$TARGET_MAPPER"
+	TARGET_MAPPER=""
+fi
+sync
+
+log "Installation to $TARGET_REAL complete!"
+cat <<DONE
+
+Next steps:
+  1. Shut down: sudo poweroff
+  2. (Optional) Unplug the USB drive (safe to keep as a rescue disk — fresh UUIDs were generated).
+  3. Power on in Developer Mode and select "Boot from internal disk".
+  4. Do NOT switch back to Secure Mode (it refuses devkey-signed kernels and clears the TPM).
+DONE
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	cat <<DONE_LUKS
+  5. After booting from internal eMMC, run 'sudo ciri-enroll-tpm' to enroll TPM2 auto-unlock
+     for the new eMMC LUKS2 container.
+DONE_LUKS
+fi
+EOF
+chmod 755 "$MNT/usr/local/sbin/ciri-install-emmc"
 
 # Clean APT cache and temporary chroot files
 run_chroot apt-get clean
@@ -1103,8 +2280,13 @@ if [[ "${#DTB_LIST[@]}" -gt 1 ]]; then
 	fdtput -d "$FIT_DIR/depthcharge.fit" /configurations default
 fi
 
-# Use root=UUID=... (not PARTUUID=%U/PARTNROFF=1, which initramfs-tools blkid cannot parse)
-printf 'kern_guid=%%U root=UUID=%s rootwait rw\n' "$ROOT_UUID" > "$FIT_DIR/cmdline.txt"
+# Use root=/dev/mapper/<name> for LUKS, or root=UUID=... (not PARTUUID=%U/PARTNROFF=1,
+# which initramfs-tools blkid cannot parse)
+if [[ "$LUKS" -eq 1 ]]; then
+	printf 'kern_guid=%%U root=/dev/mapper/%s rootwait rw console=tty1\n' "$LUKS_MAPPER" > "$FIT_DIR/cmdline.txt"
+else
+	printf 'kern_guid=%%U root=UUID=%s rootwait rw\n' "$ROOT_UUID" > "$FIT_DIR/cmdline.txt"
+fi
 dd if=/dev/zero of="$FIT_DIR/empty.bin" bs=512 count=1 status=none
 
 futility vbutil_kernel \
@@ -1141,7 +2323,12 @@ umount "$MNT"
 rmdir "$MNT"
 MNT=""
 
-e2fsck -f -p "${LOOP_DEV}p2" || true
+e2fsck -f -p "$ROOT_DEV" || true
+if [[ "$LUKS" -eq 1 ]]; then
+	udevadm settle 2>/dev/null || true
+	cryptsetup close "$LUKS_HOST_MAPPER"
+	LUKS_HOST_MAPPER=""
+fi
 losetup -d "$LOOP_DEV"
 LOOP_DEV=""
 
@@ -1170,3 +2357,12 @@ Default login credentials:
   Password: $PASSWORD
   (Root account is locked; use sudo. Root partition auto-expands on first boot.)
 EOF
+if [[ "$LUKS" -eq 1 ]]; then
+	cat <<EOF
+
+LUKS2 root encryption:
+  Enabled on ROOT-A (mapper: /dev/mapper/$LUKS_MAPPER, UUID: $LUKS_UUID).
+  Enter your passphrase on the internal screen at boot (detachable or USB keyboard).
+  After booting on Ciri, optionally run 'sudo ciri-enroll-tpm' to enable TPM2 auto-unlock via Clevis.
+EOF
+fi
