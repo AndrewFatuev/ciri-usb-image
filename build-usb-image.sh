@@ -731,13 +731,8 @@ mount --bind /sys "$MNT/sys"
 mount --bind /run "$MNT/run"
 
 log "Installing Debian packages (minimal GNOME + firmware + tools)"
-extra_pkgs=()
-if [[ "$LUKS" -eq 1 ]]; then
-	extra_pkgs+=(cryptsetup cryptsetup-initramfs dmsetup clevis clevis-luks clevis-tpm2 clevis-initramfs tpm2-tools)
-fi
 run_chroot apt-get update
 run_chroot apt-get install -y --no-install-recommends \
-	"${extra_pkgs[@]}" \
 	systemd-sysv \
 	systemd-timesyncd \
 	dbus \
@@ -748,6 +743,14 @@ run_chroot apt-get install -y --no-install-recommends \
 	curl \
 	gnupg \
 	initramfs-tools \
+	cryptsetup \
+	cryptsetup-initramfs \
+	dmsetup \
+	clevis \
+	clevis-luks \
+	clevis-tpm2 \
+	clevis-initramfs \
+	tpm2-tools \
 	zstd \
 	lz4 \
 	kmod \
@@ -796,7 +799,7 @@ run_chroot apt-get install -y --no-install-recommends \
 # on every update-initramfs run. Use /usr/local/sbin/ciri-update-kpart instead.
 
 if [[ "$LUKS" -eq 1 ]]; then
-	log "Configuring /etc/crypttab, cryptsetup-initramfs, and Clevis TPM2 hooks"
+	log "Configuring /etc/crypttab and cryptsetup-initramfs"
 	cat > "$MNT/etc/crypttab" <<EOF
 # <target name> <source device>                         <key file> <options>
 $LUKS_MAPPER    UUID=$LUKS_UUID                         none       luks,discard,initramfs
@@ -808,15 +811,19 @@ EOF
 	else
 		printf '\nCRYPTSETUP=y\n' >> "$conf_hook"
 	fi
+fi
 
-	mkdir -p "$MNT/etc/initramfs-tools/conf.d" "$MNT/etc/initramfs-tools/hooks"
-	cat > "$MNT/etc/initramfs-tools/conf.d/clevis-no-net.conf" <<'EOF'
+# Always install Clevis TPM2 helpers and hooks so an unencrypted USB image
+# can still migrate directly to a LUKS2-encrypted eMMC via ciri-install-emmc --luks.
+log "Installing Clevis TPM2 helpers and initramfs hooks"
+mkdir -p "$MNT/etc/initramfs-tools/conf.d" "$MNT/etc/initramfs-tools/hooks"
+cat > "$MNT/etc/initramfs-tools/conf.d/clevis-no-net.conf" <<'EOF'
 # Offline TPM2 unlock only; prevent clevis-initramfs from waiting on DHCP/networking.
 IP=off
 EOF
 
-	mkdir -p "$MNT/usr/local/bin"
-	cat > "$MNT/usr/local/bin/clevis-pin-tpm2" <<'EOF'
+mkdir -p "$MNT/usr/local/bin"
+cat > "$MNT/usr/local/bin/clevis-pin-tpm2" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -1071,9 +1078,9 @@ case "$mode" in
 		exit 2 ;;
 esac
 EOF
-	chmod 755 "$MNT/usr/local/bin/clevis-pin-tpm2"
+chmod 755 "$MNT/usr/local/bin/clevis-pin-tpm2"
 
-	cat > "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti" <<'EOF'
+cat > "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti" <<'EOF'
 #!/bin/sh
 # Ensure the dlopen'd TPM2 device TCTI library and custom Clevis TPM2 pin
 # wrapper (persistent SRK handle support) are included in initramfs.
@@ -1091,8 +1098,7 @@ if [ -x /usr/local/bin/clevis-pin-tpm2 ]; then
 fi
 exit 0
 EOF
-	chmod 755 "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti"
-fi
+chmod 755 "$MNT/etc/initramfs-tools/hooks/ciri-tpm2-tcti"
 
 # Configure locale
 sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' "$MNT/etc/locale.gen"
@@ -1582,8 +1588,8 @@ echo "Done. Reboot to use the updated kernel/initramfs."
 EOF
 chmod 755 "$MNT/usr/local/sbin/ciri-update-kpart"
 
-if [[ "$LUKS" -eq 1 ]]; then
-	cat > "$MNT/usr/local/sbin/ciri-enroll-tpm" <<'EOF'
+# Install TPM2 Clevis enrollment helper on all images (used on LUKS2 roots)
+cat > "$MNT/usr/local/sbin/ciri-enroll-tpm" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 
@@ -1771,8 +1777,7 @@ fi
 refresh_boot_image
 echo "Done. TPM2 auto-unlock is enrolled on $PART_DEV; your recovery passphrase remains active as a fallback."
 EOF
-	chmod 755 "$MNT/usr/local/sbin/ciri-enroll-tpm"
-fi
+chmod 755 "$MNT/usr/local/sbin/ciri-enroll-tpm"
 
 # Install live USB -> internal eMMC migration helper
 cat > "$MNT/usr/local/sbin/ciri-install-emmc" <<'EOF'
@@ -1961,6 +1966,21 @@ VMLINUZ="/boot/vmlinuz-$KREL"
 DTB_DIR="/usr/lib/linux-image-$KREL/mediatek"
 [[ -f "$VMLINUZ" ]] || die "Missing kernel image: $VMLINUZ"
 [[ -r "$KEYBLOCK" && -r "$SIGNPRIV" ]] || die "Missing vboot devkeys in /usr/share/vboot/devkeys/"
+if [[ "$USE_LUKS" -eq 1 ]]; then
+	[[ -x /usr/share/initramfs-tools/hooks/cryptroot ]] || \
+		die "Missing cryptsetup-initramfs hook (/usr/share/initramfs-tools/hooks/cryptroot)."
+	if [[ -r "/boot/config-$KREL" ]]; then
+		missing_kcfg=()
+		for opt in CONFIG_BLK_DEV_DM CONFIG_DM_CRYPT CONFIG_CRYPTO_XTS; do
+			if ! grep -qE "^${opt}=[ym]$" "/boot/config-$KREL"; then
+				missing_kcfg+=("$opt")
+			fi
+		done
+		if [[ "${#missing_kcfg[@]}" -gt 0 ]]; then
+			die "Running kernel ($KREL) lacks required LUKS options (${missing_kcfg[*]})."
+		fi
+	fi
+fi
 shopt -s nullglob
 DTBS=("$DTB_DIR"/mt8188-geralt-ciri-sku*.dtb)
 shopt -u nullglob
@@ -2107,7 +2127,7 @@ awk -v spec="$NEW_ROOT_SPEC" '
 mv "$MNT/etc/fstab.new" "$MNT/etc/fstab"
 
 if [[ "$USE_LUKS" -eq 1 ]]; then
-	log "Updating /etc/crypttab on target rootfs"
+	log "Updating /etc/crypttab and initramfs modules on target rootfs"
 	cat > "$MNT/etc/crypttab" <<CRYPTTAB
 # <target name> <source device>                         <key file> <options>
 $LUKS_MAPPER    UUID=$LUKS_UUID                         none       luks,discard,initramfs
@@ -2118,6 +2138,33 @@ CRYPTTAB
 		sed -i -E 's/^#?CRYPTSETUP=.*/CRYPTSETUP=y/' "$conf_hook"
 	else
 		printf '\nCRYPTSETUP=y\n' >> "$conf_hook"
+	fi
+	mkdir -p "$MNT/etc/initramfs-tools"
+	touch "$MNT/etc/initramfs-tools/modules"
+	for mod in \
+		pwm-mtk-disp \
+		pwm_bl \
+		phy-mtk-mipi-dsi-drv \
+		panel-himax-hx83102 \
+		phy-mtk-dp \
+		mtk_dp \
+		mediatek-drm \
+		dm_crypt \
+		xts \
+		aes_ce_blk \
+		algif_skcipher \
+		tpm_tis_i2c_cr50; do
+		if ! grep -qxF "$mod" "$MNT/etc/initramfs-tools/modules"; then
+			printf '%s\n' "$mod" >> "$MNT/etc/initramfs-tools/modules"
+		fi
+	done
+else
+	if [[ -f "$MNT/etc/crypttab" ]]; then
+		sed -i -E "/^[[:space:]]*${LUKS_MAPPER}[[:space:]]/d" "$MNT/etc/crypttab"
+	fi
+	conf_hook="$MNT/etc/cryptsetup-initramfs/conf-hook"
+	if [[ -f "$conf_hook" ]] && grep -qE '^#?CRYPTSETUP=' "$conf_hook"; then
+		sed -i -E 's/^#?CRYPTSETUP=.*/CRYPTSETUP=n/' "$conf_hook"
 	fi
 fi
 
@@ -2139,6 +2186,27 @@ chroot "$MNT" /usr/bin/env -i \
 	update-initramfs -u -k "$KREL"
 
 if [[ "$USE_LUKS" -eq 1 ]]; then
+	initrd_list=$(chroot "$MNT" /usr/bin/env -i \
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		lsinitramfs "/boot/initrd.img-$KREL")
+	for req in \
+		'sbin/cryptsetup' \
+		'mediatek-drm\.ko' \
+		'panel-himax-hx83102\.ko' \
+		'pwm-mtk-disp\.ko' \
+		'pwm_bl\.ko' \
+		'phy-mtk-mipi-dsi-drv\.ko' \
+		'phy-mtk-dp\.ko' \
+		'mtk_dp\.ko' \
+		'clevis-decrypt-tpm2' \
+		'clevis-pin-tpm2' \
+		'tpm2_unseal' \
+		'libtss2-tcti-device\.so'; do
+		if ! grep -qE "$req" <<< "$initrd_list"; then
+			die "Target initramfs is missing '$req' required for LUKS2/Clevis TPM2 unlock on Ciri."
+		fi
+	done
+
 	rm -rf "$MNT/tmp/initrd-check"
 	chroot "$MNT" /usr/bin/env -i \
 		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

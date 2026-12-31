@@ -106,7 +106,7 @@ Once booted from USB, you can migrate your live system (with fresh UUIDs, so the
 sudo ciri-install-emmc
 ```
 
-This permanently erases ChromeOS on `/dev/mmcblk0`, creates a ChromeOS Depthcharge GPT layout (`KERN-A` + `ROOT-A` filling the eMMC), matches the current `/` encryption setting (override with `--luks` or `--no-luks`), copies `/` via `rsync`, regenerates the initramfs, and flashes the signed kernel to `/dev/mmcblk0p1`.
+This permanently erases ChromeOS on `/dev/mmcblk0`, creates a ChromeOS Depthcharge GPT layout (`KERN-A` + `ROOT-A` filling the eMMC), matches the current `/` encryption setting (override with `--luks` or `--no-luks`), copies `/` via `rsync`, regenerates the initramfs, and flashes the signed kernel to `/dev/mmcblk0p1`. All images include the LUKS2 and Clevis TPM2 packages/helpers, so even an unencrypted USB can install directly to an encrypted eMMC with `sudo ciri-install-emmc --luks` (and an encrypted USB can install unencrypted with `--no-luks`).
 
 After completion:
 1. Run `sudo poweroff`, power on in Developer Mode, and select **Boot from internal disk**.
