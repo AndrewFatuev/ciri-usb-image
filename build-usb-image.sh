@@ -613,6 +613,18 @@ if [[ "$LUKS" -eq 1 ]]; then
 	fi
 fi
 
+if [[ "$SKIP_KERNEL_BUILD" -eq 1 && -r "$KOUT/config" ]]; then
+	missing_cf_kcfg=()
+	for opt in CONFIG_VSOCKETS CONFIG_VHOST_VSOCK CONFIG_VHOST_NET CONFIG_NF_TABLES CONFIG_NFT_NAT CONFIG_NFT_MASQ CONFIG_UCLAMP_TASK CONFIG_UCLAMP_TASK_GROUP; do
+		if ! grep -qE "^${opt}=[ym]$" "$KOUT/config"; then
+			missing_cf_kcfg+=("$opt")
+		fi
+	done
+	if [[ "${#missing_cf_kcfg[@]}" -gt 0 ]]; then
+		warn "Cached kernel at $KOUT lacks Cuttlefish/Ika options (${missing_cf_kcfg[*]}). Rebuild without --skip-kernel-build to enable Cuttlefish/Ika support."
+	fi
+fi
+
 # ---------------------------------------------------------------------------
 # Phase 4: Create GPT disk image with ChromeOS Depthcharge layout
 # ---------------------------------------------------------------------------
@@ -1112,6 +1124,11 @@ EOF
 if ! run_chroot id "$USERNAME" >/dev/null 2>&1; then
 	run_chroot useradd -m -s /bin/bash -G sudo,audio,video,input,plugdev,netdev "$USERNAME"
 fi
+for grp in kvm render; do
+	if run_chroot getent group "$grp" >/dev/null 2>&1; then
+		run_chroot usermod -aG "$grp" "$USERNAME"
+	fi
+done
 printf '%s:%s\n' "$USERNAME" "$PASSWORD" | run_chroot chpasswd
 run_chroot passwd -l root
 
@@ -2306,6 +2323,657 @@ DONE_LUKS
 fi
 EOF
 chmod 755 "$MNT/usr/local/sbin/ciri-install-emmc"
+
+# Install in-place USB -> internal eMMC update helper
+cat > "$MNT/usr/local/sbin/ciri-update-emmc" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET="/dev/mmcblk0"
+KERNEL_ONLY=0
+PRUNE_OLD_KERNELS=0
+NO_TPM_UNLOCK=0
+LUKS_PASSWORD=""
+LUKS_PASSWORD_CLI=0
+LUKS_PASSWORD_FILE=""
+ASSUME_YES=0
+
+KEYBLOCK="/usr/share/vboot/devkeys/kernel.keyblock"
+SIGNPRIV="/usr/share/vboot/devkeys/kernel_data_key.vbprivk"
+
+# Runtime state for cleanup trap
+MNT=""
+TMP_FIT=""
+TARGET_MAPPER=""
+
+log() {
+	printf '\n==> %s\n' "$*"
+}
+
+die() {
+	printf 'ERROR: %s\n' "$*" >&2
+	exit 1
+}
+
+cleanup() {
+	local rc=$?
+	set +e
+	if [[ -n "$MNT" && -d "$MNT" ]]; then
+		local sub
+		for sub in run sys proc dev/pts dev; do
+			if mountpoint -q "$MNT/$sub"; then
+				umount "$MNT/$sub" || umount -l "$MNT/$sub"
+			fi
+		done
+		if mountpoint -q "$MNT"; then
+			sync
+			umount "$MNT" || umount -l "$MNT"
+		fi
+		rmdir "$MNT" 2>/dev/null || true
+	fi
+	if [[ -n "$TARGET_MAPPER" && -e "/dev/mapper/$TARGET_MAPPER" ]]; then
+		udevadm settle 2>/dev/null || true
+		cryptsetup close "$TARGET_MAPPER" 2>/dev/null || true
+	fi
+	if [[ -n "$TMP_FIT" && -d "$TMP_FIT" ]]; then
+		rm -rf "$TMP_FIT"
+	fi
+	exit "$rc"
+}
+trap cleanup EXIT
+
+usage() {
+	cat <<USAGE
+Usage: sudo $0 [OPTIONS]
+
+Update the kernel, DTBs, modules, Ciri firmware/configs/helpers, initramfs,
+and signed KERN-A partition on an existing internal eMMC Debian install from
+a live USB-booted Ciri system.
+
+Updates in place without modifying /home, installed packages, /etc/fstab,
+/etc/crypttab, UUIDs, or LUKS/TPM2 keys.
+
+Options:
+  --target DEV              Target whole disk device (default: $TARGET)
+  --kernel-only             Update only kernel, DTBs, modules, initramfs, and KERN-A
+  --luks-password PASS      LUKS2 passphrase for an encrypted eMMC root
+  --luks-password-file PATH Read LUKS2 passphrase from first line of file
+  --no-tpm-unlock           Skip automatic Clevis TPM2 unlock attempt for LUKS2
+  --prune-old-kernels       Remove older kernel/module/initrd/linux-image entries
+                            on the target that do not match the running kernel
+  --yes                     Skip interactive confirmation prompt
+  -h, --help                Show this help message and exit
+USAGE
+}
+
+sync_file() {
+	local src="$1" mode="$2"
+	if [[ -f "$src" ]]; then
+		mkdir -p "$MNT$(dirname "$src")"
+		install -m "$mode" "$src" "$MNT$src"
+	fi
+}
+
+while [[ $# -gt 0 ]]; do
+	case "$1" in
+		--target)
+			[[ $# -ge 2 ]] || die "--target requires a block device path"
+			TARGET="$2"; shift 2 ;;
+		--kernel-only)
+			KERNEL_ONLY=1; shift ;;
+		--luks-password)
+			[[ $# -ge 2 ]] || die "--luks-password requires a value"
+			LUKS_PASSWORD="$2"; LUKS_PASSWORD_CLI=1; shift 2 ;;
+		--luks-password-file)
+			[[ $# -ge 2 ]] || die "--luks-password-file requires a path"
+			LUKS_PASSWORD_FILE="$2"; shift 2 ;;
+		--no-tpm-unlock)
+			NO_TPM_UNLOCK=1; shift ;;
+		--prune-old-kernels)
+			PRUNE_OLD_KERNELS=1; shift ;;
+		--yes)
+			ASSUME_YES=1; shift ;;
+		-h|--help)
+			usage; exit 0 ;;
+		*)
+			die "Unknown option: $1 (try --help)" ;;
+	esac
+done
+
+if [[ "${EUID}" -ne 0 ]]; then
+	die "This script must run as root: sudo $0 $*"
+fi
+
+if [[ "$LUKS_PASSWORD_CLI" -eq 1 && -n "$LUKS_PASSWORD_FILE" ]]; then
+	die "Specify only one of --luks-password or --luks-password-file."
+fi
+
+[[ -b "$TARGET" ]] || die "Target device does not exist or is not a block device: $TARGET"
+TARGET_REAL=$(realpath "$TARGET")
+[[ "$(lsblk -ndo TYPE "$TARGET_REAL" 2>/dev/null || true)" == "disk" ]] || \
+	die "Target must be a whole disk device (not a partition): $TARGET_REAL"
+
+# Resolve currently booted root disk and kernel partition disk to prevent self-update
+ROOT_SRC=$(findmnt -n -o SOURCE /)
+ROOT_TYPE=$(lsblk -no TYPE "$ROOT_SRC" 2>/dev/null | head -n 1 || true)
+if [[ "$ROOT_TYPE" == "crypt" ]]; then
+	CUR_CRYPT_NAME=$(basename "$ROOT_SRC")
+	CUR_ROOT_PART=$(cryptsetup status "$CUR_CRYPT_NAME" | awk '$1 == "device:" {print $2; exit}')
+else
+	CUR_ROOT_PART="$ROOT_SRC"
+fi
+CUR_ROOT_PK=$(lsblk -ndo PKNAME "$CUR_ROOT_PART" 2>/dev/null || true)
+if [[ -n "$CUR_ROOT_PK" ]]; then
+	CUR_ROOT_DISK=$(realpath "/dev/$CUR_ROOT_PK")
+	if [[ "$TARGET_REAL" == "$CUR_ROOT_DISK" ]]; then
+		die "Refusing to update currently booted root disk ($TARGET_REAL). When booted from eMMC, run 'sudo ciri-update-kpart' instead."
+	fi
+fi
+
+KERN_GUID=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^kern_guid=//p' | head -n 1 || true)
+if [[ -n "$KERN_GUID" ]]; then
+	CUR_KERN_PART=$(blkid -t PARTUUID="$KERN_GUID" -o device 2>/dev/null | head -n 1 || true)
+	if [[ -n "$CUR_KERN_PART" ]]; then
+		CUR_KERN_PK=$(lsblk -ndo PKNAME "$CUR_KERN_PART" 2>/dev/null || true)
+		if [[ -n "$CUR_KERN_PK" && "$TARGET_REAL" == "$(realpath "/dev/$CUR_KERN_PK")" ]]; then
+			die "Refusing to update currently booted kernel disk ($TARGET_REAL). When booted from eMMC, run 'sudo ciri-update-kpart' instead."
+		fi
+	fi
+fi
+
+if [[ "$TARGET_REAL" =~ [0-9]$ ]]; then
+	PART_KERN="${TARGET_REAL}p1"
+	PART_ROOT="${TARGET_REAL}p2"
+else
+	PART_KERN="${TARGET_REAL}1"
+	PART_ROOT="${TARGET_REAL}2"
+fi
+[[ -b "$PART_KERN" && -b "$PART_ROOT" ]] || \
+	die "Expected partitions $PART_KERN and $PART_ROOT not found on $TARGET_REAL. Use 'sudo ciri-install-emmc' for a fresh install."
+
+# Refuse if any partition/child on the target disk is currently mounted
+if lsblk -nr -o MOUNTPOINTS "$TARGET_REAL" 2>/dev/null | grep -q '[^[:space:]]'; then
+	die "One or more partitions on $TARGET_REAL are currently mounted. Unmount them first."
+fi
+
+# Verify required tools on the running USB system
+REQ_TOOLS=(rsync mkimage fdtget fdtput lz4 futility blkid lsblk findmnt blockdev chroot)
+missing_tools=()
+for tool in "${REQ_TOOLS[@]}"; do
+	command -v "$tool" >/dev/null 2>&1 || missing_tools+=("$tool")
+done
+if [[ "${#missing_tools[@]}" -gt 0 ]]; then
+	die "Missing required tools: ${missing_tools[*]}"
+fi
+
+# Verify source kernel artifacts on the running USB system
+KREL=$(uname -r)
+VMLINUZ="/boot/vmlinuz-$KREL"
+SYSMAP="/boot/System.map-$KREL"
+KCONFIG="/boot/config-$KREL"
+DTB_DIR="/usr/lib/linux-image-$KREL/mediatek"
+MOD_DIR="/lib/modules/$KREL"
+
+[[ -f "$VMLINUZ" ]] || die "Missing kernel image: $VMLINUZ"
+[[ -f "$SYSMAP" ]] || die "Missing System.map: $SYSMAP"
+[[ -f "$KCONFIG" ]] || die "Missing kernel config: $KCONFIG"
+[[ -d "$MOD_DIR" ]] || die "Missing modules directory: $MOD_DIR"
+[[ -r "$KEYBLOCK" && -r "$SIGNPRIV" ]] || die "Missing vboot devkeys in /usr/share/vboot/devkeys/"
+
+shopt -s nullglob
+SRC_DTBS=("$DTB_DIR"/mt8188-geralt-ciri-sku*.dtb)
+shopt -u nullglob
+[[ "${#SRC_DTBS[@]}" -gt 0 ]] || die "No Ciri DTBs found in $DTB_DIR"
+
+# Detect target ROOT-A filesystem type
+ROOT_FS_TYPE=$(blkid -s TYPE -o value "$PART_ROOT" 2>/dev/null || true)
+TARGET_LUKS=0
+LUKS_UUID=""
+if [[ "$ROOT_FS_TYPE" == "crypto_LUKS" ]]; then
+	TARGET_LUKS=1
+	command -v cryptsetup >/dev/null 2>&1 || die "cryptsetup is required to update LUKS2 target $PART_ROOT."
+	LUKS_UUID=$(cryptsetup luksUUID "$PART_ROOT")
+	[[ -n "$LUKS_UUID" ]] || die "Could not read LUKS UUID from $PART_ROOT."
+	missing_kcfg=()
+	for opt in CONFIG_BLK_DEV_DM CONFIG_DM_CRYPT CONFIG_CRYPTO_XTS; do
+		if ! grep -qE "^${opt}=[ym]$" "$KCONFIG"; then
+			missing_kcfg+=("$opt")
+		fi
+	done
+	if [[ "${#missing_kcfg[@]}" -gt 0 ]]; then
+		die "Running kernel ($KREL) lacks required LUKS options (${missing_kcfg[*]}) for encrypted target $PART_ROOT."
+	fi
+elif [[ "$ROOT_FS_TYPE" == "ext4" ]]; then
+	TARGET_LUKS=0
+else
+	die "Target partition $PART_ROOT has unsupported or missing filesystem type ('${ROOT_FS_TYPE:-none}'). Expected ext4 or crypto_LUKS (use 'sudo ciri-install-emmc' for a fresh install)."
+fi
+
+TARGET_DESC=$(lsblk -ndo SIZE,MODEL "$TARGET_REAL" 2>/dev/null || true)
+MODE_DESC="unencrypted ext4"
+[[ "$TARGET_LUKS" -eq 1 ]] && MODE_DESC="LUKS2-encrypted ext4"
+SCOPE_DESC="kernel, DTBs, modules, Ciri firmware/configs/helpers, initramfs, KERN-A"
+[[ "$KERNEL_ONLY" -eq 1 ]] && SCOPE_DESC="kernel, DTBs, modules, initramfs, KERN-A (--kernel-only)"
+PRUNE_DESC="no"
+[[ "$PRUNE_OLD_KERNELS" -eq 1 ]] && PRUNE_DESC="yes"
+
+if [[ "$ASSUME_YES" -eq 0 ]]; then
+	printf '\nAbout to update existing Ciri installation in place:\n'
+	printf '  Target disk:       %s (%s)\n' "$TARGET_REAL" "${TARGET_DESC:-unknown}"
+	printf '  Partitions:        KERN-A=%s, ROOT-A=%s\n' "$PART_KERN" "$PART_ROOT"
+	printf '  Target mode:       %s\n' "$MODE_DESC"
+	printf '  Kernel version:    %s (%d Ciri SKU DTBs)\n' "$KREL" "${#SRC_DTBS[@]}"
+	printf '  Update scope:      %s\n' "$SCOPE_DESC"
+	printf '  Prune old kernels: %s\n' "$PRUNE_DESC"
+	printf '\nUser data, /home, installed packages, /etc/fstab, /etc/crypttab, UUIDs, and LUKS/TPM2 keys will be preserved.\n'
+	read -r -p "Type YES to continue: " confirm
+	if [[ "$confirm" != "YES" ]]; then
+		die "Aborted by user."
+	fi
+fi
+
+# Unlock LUKS2 target if needed
+if [[ "$TARGET_LUKS" -eq 1 ]]; then
+	TARGET_MAPPER="ciri-emmc-update-$$"
+	if [[ -n "$LUKS_PASSWORD_FILE" ]]; then
+		[[ -r "$LUKS_PASSWORD_FILE" ]] || die "LUKS password file not readable: $LUKS_PASSWORD_FILE"
+		IFS= read -r LUKS_PASSWORD < "$LUKS_PASSWORD_FILE" || [[ -n "$LUKS_PASSWORD" ]]
+		[[ -n "$LUKS_PASSWORD" ]] || die "LUKS2 passphrase file is empty."
+	fi
+
+	unlocked=0
+	if [[ -n "$LUKS_PASSWORD" ]]; then
+		log "Unlocking $PART_ROOT with provided passphrase"
+		printf '%s' "$LUKS_PASSWORD" | cryptsetup open --type luks2 --key-file - "$PART_ROOT" "$TARGET_MAPPER"
+		LUKS_PASSWORD=""
+		unlocked=1
+	elif [[ "$NO_TPM_UNLOCK" -eq 0 ]] && command -v clevis >/dev/null 2>&1; then
+		modprobe tpm_tis_i2c_cr50 2>/dev/null || true
+		if [[ -e /dev/tpmrm0 ]] && clevis luks list -d "$PART_ROOT" 2>/dev/null | grep -qw tpm2; then
+			log "Attempting automatic TPM2 unlock of $PART_ROOT via Clevis"
+			if clevis luks unlock -d "$PART_ROOT" -n "$TARGET_MAPPER"; then
+				unlocked=1
+			else
+				echo "WARNING: Automatic TPM2 unlock failed; falling back to passphrase prompt." >&2
+			fi
+		fi
+	fi
+
+	if [[ "$unlocked" -eq 0 ]]; then
+		if [[ -t 0 ]]; then
+			log "Unlocking LUKS2 target $PART_ROOT"
+			cryptsetup open --type luks2 "$PART_ROOT" "$TARGET_MAPPER"
+		else
+			die "Could not unlock $PART_ROOT non-interactively. Use --luks-password or --luks-password-file."
+		fi
+	fi
+	ROOT_DEV="/dev/mapper/$TARGET_MAPPER"
+else
+	ROOT_DEV="$PART_ROOT"
+fi
+
+# Mount and validate target rootfs
+MNT=$(mktemp -d /tmp/ciri-emmc-update.XXXXXX)
+mount "$ROOT_DEV" "$MNT"
+
+if [[ ! -f "$MNT/etc/debian_version" || ! -f "$MNT/etc/fstab" || ! -d "$MNT/boot" ]]; then
+	die "Target $ROOT_DEV does not look like an existing Debian rootfs (missing /etc/debian_version, /etc/fstab, or /boot)."
+fi
+
+# Resolve boot cmdline from target without modifying /etc/fstab or /etc/crypttab
+if [[ "$TARGET_LUKS" -eq 1 ]]; then
+	LUKS_MAPPER=""
+	if [[ -f "$MNT/etc/crypttab" ]]; then
+		LUKS_MAPPER=$(awk -v u="UUID=$LUKS_UUID" '
+			/^[[:space:]]*#/ || NF < 2 { next }
+			$2 == u { print $1; exit }
+		' "$MNT/etc/crypttab")
+		if [[ -z "$LUKS_MAPPER" ]]; then
+			LUKS_MAPPER=$(awk '
+				/^[[:space:]]*#/ || NF < 2 { next }
+				{ print $1; exit }
+			' "$MNT/etc/crypttab")
+		fi
+	fi
+	[[ -n "$LUKS_MAPPER" ]] || LUKS_MAPPER="cryptroot"
+
+	FSTAB_ROOT=$(awk '
+		/^[[:space:]]*#/ || NF < 2 { next }
+		$2 == "/" { print $1; exit }
+	' "$MNT/etc/fstab")
+	if [[ "$FSTAB_ROOT" == /dev/mapper/* && "$FSTAB_ROOT" != "/dev/mapper/$LUKS_MAPPER" ]]; then
+		die "Target /etc/fstab root ($FSTAB_ROOT) disagrees with /etc/crypttab mapper (/dev/mapper/$LUKS_MAPPER)."
+	fi
+	CMDLINE="kern_guid=%U root=/dev/mapper/$LUKS_MAPPER rootwait rw console=tty1"
+else
+	ROOT_UUID=$(blkid -s UUID -o value "$ROOT_DEV" 2>/dev/null || true)
+	[[ -n "$ROOT_UUID" ]] || die "Could not determine ext4 UUID of $ROOT_DEV."
+	CMDLINE="kern_guid=%U root=UUID=$ROOT_UUID rootwait rw"
+fi
+
+# 1. Sync kernel, DTBs, and modules
+log "Syncing kernel $KREL, DTBs, and modules to $TARGET_REAL"
+install -m 644 "$VMLINUZ" "$MNT/boot/vmlinuz-$KREL"
+install -m 644 "$SYSMAP" "$MNT/boot/System.map-$KREL"
+install -m 644 "$KCONFIG" "$MNT/boot/config-$KREL"
+mkdir -p "$MNT/usr/lib/linux-image-$KREL/mediatek"
+install -m 644 "${SRC_DTBS[@]}" "$MNT/usr/lib/linux-image-$KREL/mediatek/"
+mkdir -p "$MNT/lib/modules/$KREL"
+rsync -a --delete "$MOD_DIR/" "$MNT/lib/modules/$KREL/"
+
+if [[ "$PRUNE_OLD_KERNELS" -eq 1 ]]; then
+	log "Pruning old kernel entries not matching $KREL"
+	shopt -s nullglob
+	for prefix in vmlinuz System.map config initrd.img; do
+		for f in "$MNT/boot/${prefix}-"*; do
+			suffix="${f##*/${prefix}-}"
+			if [[ "$suffix" != "$KREL" ]]; then
+				echo "  removing $f"
+				rm -f "$f"
+			fi
+		done
+	done
+	for d in "$MNT/lib/modules/"*; do
+		if [[ -d "$d" && "$(basename "$d")" != "$KREL" ]]; then
+			echo "  removing $d"
+			rm -rf "$d"
+		fi
+	done
+	for d in "$MNT/usr/lib/linux-image-"*; do
+		if [[ -d "$d" && "$(basename "$d")" != "linux-image-$KREL" ]]; then
+			echo "  removing $d"
+			rm -rf "$d"
+		fi
+	done
+	shopt -u nullglob
+fi
+
+# 2. Sync Ciri firmware, patched libcamera, helpers, and configs (unless --kernel-only)
+if [[ "$KERNEL_ONLY" -eq 0 ]]; then
+	log "Syncing ChromeOS & Waves MaxxAudio firmware"
+	if [[ -f /var/lib/ciri-support/firmware.list ]]; then
+		mkdir -p "$MNT/var/lib/ciri-support"
+		install -m 644 /var/lib/ciri-support/firmware.list "$MNT/var/lib/ciri-support/firmware.list"
+		while IFS= read -r fw_path || [[ -n "$fw_path" ]]; do
+			[[ -n "$fw_path" && "$fw_path" != \#* ]] || continue
+			if [[ -f "$fw_path" ]]; then
+				mkdir -p "$MNT$(dirname "$fw_path")"
+				install -m 644 "$fw_path" "$MNT$fw_path"
+			fi
+		done < /var/lib/ciri-support/firmware.list
+	fi
+
+	if [[ -f "$MNT/lib/firmware/mediatek/mt8188/scp.img" && ! -e "$MNT/lib/firmware/mediatek/mt8188/scp_c0.img" ]]; then
+		ln -s scp.img "$MNT/lib/firmware/mediatek/mt8188/scp_c0.img"
+	fi
+
+	for sof_blob in \
+		/lib/firmware/mediatek/sof/sof-mt8188.ri \
+		/lib/firmware/mediatek/sof-tplg/sof-mt8188.tplg; do
+		if [[ -f "$sof_blob" ]]; then
+			if [[ -f "$MNT$sof_blob" && ! -e "$MNT${sof_blob}.debian" ]]; then
+				cp "$MNT$sof_blob" "$MNT${sof_blob}.debian"
+			fi
+			mkdir -p "$MNT$(dirname "$sof_blob")"
+			install -m 644 "$sof_blob" "$MNT$sof_blob"
+		fi
+	done
+
+	if [[ -d /opt/waves/ciri.rt5682 ]]; then
+		mkdir -p "$MNT/opt/waves/ciri.rt5682"
+		rsync -a /opt/waves/ciri.rt5682/ "$MNT/opt/waves/ciri.rt5682/"
+	fi
+
+	log "Syncing patched libcamera under /usr/local"
+	shopt -s nullglob
+	libcam_libs=(/usr/local/lib/aarch64-linux-gnu/libcamera*.so*)
+	shopt -u nullglob
+	if [[ "${#libcam_libs[@]}" -gt 0 ]]; then
+		mkdir -p "$MNT/usr/local/lib/aarch64-linux-gnu"
+		rsync -a "${libcam_libs[@]}" "$MNT/usr/local/lib/aarch64-linux-gnu/"
+	fi
+	for libcam_dir in \
+		/usr/local/lib/aarch64-linux-gnu/libcamera \
+		/usr/local/libexec/aarch64-linux-gnu/libcamera \
+		/usr/local/include/libcamera \
+		/usr/local/share/libcamera; do
+		if [[ -d "$libcam_dir" ]]; then
+			mkdir -p "$MNT$libcam_dir"
+			rsync -a --delete "$libcam_dir/" "$MNT$libcam_dir/"
+		fi
+	done
+	sync_file /etc/ld.so.conf.d/00-ciri-libcamera.conf 644
+
+	log "Syncing Ciri helper scripts, hooks, and configs"
+	for helper in \
+		/usr/local/bin/clevis-pin-tpm2 \
+		/usr/local/sbin/ciri-update-kpart \
+		/usr/local/sbin/ciri-enroll-tpm \
+		/usr/local/sbin/ciri-install-emmc \
+		/usr/local/sbin/ciri-update-emmc \
+		/usr/local/sbin/ciri-grow-rootfs \
+		/etc/initramfs-tools/hooks/ciri-tpm2-tcti \
+		/usr/share/initramfs-tools/hooks/ciri-himax-fw \
+		/usr/libexec/ciri-speaker-calibration \
+		/usr/sbin/ciri-firmware-update; do
+		sync_file "$helper" 755
+	done
+
+	for cfg in \
+		/etc/initramfs-tools/conf.d/clevis-no-net.conf \
+		/etc/modules-load.d/ciri-camera.conf \
+		/etc/udev/rules.d/60-ciri-dma-heap.rules \
+		/usr/share/pipewire/pipewire.conf.d/60-ciri-speaker-ceiling.conf \
+		/usr/lib/udev/hwdb.d/61-ciri-accel.hwdb \
+		/usr/lib/udev/rules.d/60-cpu-thermal-power-allocator.rules \
+		/usr/lib/udev/rules.d/90-ciri-stylus-rotation.rules \
+		/usr/share/libwacom/google-ciri-hxtp.tablet \
+		/usr/lib/systemd/system/ciri-speaker-calibration.service \
+		/usr/lib/NetworkManager/conf.d/99-ciri-wifi-no-powersave.conf \
+		/usr/share/wireplumber/wireplumber.conf.d/51-ciri-disable-pro-audio.conf \
+		/etc/chromium.d/ciri-v4l2; do
+		sync_file "$cfg" 644
+	done
+
+	if [[ -d /usr/share/alsa/ucm2/conf.d/sof-mt8188_m983 ]]; then
+		mkdir -p "$MNT/usr/share/alsa/ucm2/conf.d/sof-mt8188_m983"
+		rsync -a /usr/share/alsa/ucm2/conf.d/sof-mt8188_m983/ "$MNT/usr/share/alsa/ucm2/conf.d/sof-mt8188_m983/"
+	fi
+
+	# Idempotently ensure required initramfs modules are listed
+	mkdir -p "$MNT/etc/initramfs-tools"
+	touch "$MNT/etc/initramfs-tools/modules"
+	base_mods=(xhci_mtk mtu3 phy_mtk_tphy usb_storage uas sd_mod ext4 hid_himax)
+	luks_mods=(
+		pwm-mtk-disp
+		pwm_bl
+		phy-mtk-mipi-dsi-drv
+		panel-himax-hx83102
+		phy-mtk-dp
+		mtk_dp
+		mediatek-drm
+		dm_crypt
+		xts
+		aes_ce_blk
+		algif_skcipher
+		tpm_tis_i2c_cr50
+	)
+	for mod in "${base_mods[@]}"; do
+		if ! grep -qxF "$mod" "$MNT/etc/initramfs-tools/modules"; then
+			printf '%s\n' "$mod" >> "$MNT/etc/initramfs-tools/modules"
+		fi
+	done
+	if [[ "$TARGET_LUKS" -eq 1 ]]; then
+		for mod in "${luks_mods[@]}"; do
+			if ! grep -qxF "$mod" "$MNT/etc/initramfs-tools/modules"; then
+				printf '%s\n' "$mod" >> "$MNT/etc/initramfs-tools/modules"
+			fi
+		done
+	fi
+fi
+
+# 3. Rebuild depmod, ldconfig, hwdb, and initramfs inside target chroot
+log "Updating depmod and initramfs for $KREL on target"
+mount --bind /dev "$MNT/dev"
+mount --bind /dev/pts "$MNT/dev/pts"
+mount --bind /proc "$MNT/proc"
+mount --bind /sys "$MNT/sys"
+mount --bind /run "$MNT/run"
+
+chroot "$MNT" /usr/bin/env -i \
+	HOME=/root \
+	PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	LC_ALL=C.UTF-8 \
+	depmod -a "$KREL"
+
+if [[ "$KERNEL_ONLY" -eq 0 ]]; then
+	chroot "$MNT" /usr/bin/env -i \
+		HOME=/root \
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		LC_ALL=C.UTF-8 \
+		ldconfig
+	chroot "$MNT" /usr/bin/env -i \
+		HOME=/root \
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		LC_ALL=C.UTF-8 \
+		sh -c 'command -v systemd-hwdb >/dev/null 2>&1 && systemd-hwdb update || true'
+fi
+
+rm -f "$MNT/boot/initrd.img-$KREL"
+chroot "$MNT" /usr/bin/env -i \
+	HOME=/root \
+	PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	LC_ALL=C.UTF-8 \
+	update-initramfs -c -k "$KREL"
+
+initrd_list=$(chroot "$MNT" /usr/bin/env -i \
+	PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+	lsinitramfs "/boot/initrd.img-$KREL")
+if ! grep -q 'himax_i2chid_1002.bin' <<< "$initrd_list"; then
+	die "Target initramfs is missing himax_i2chid_1002.bin; check ciri-himax-fw hook."
+fi
+
+if [[ "$TARGET_LUKS" -eq 1 ]]; then
+	for req in \
+		'sbin/cryptsetup' \
+		'mediatek-drm\.ko' \
+		'panel-himax-hx83102\.ko' \
+		'pwm-mtk-disp\.ko' \
+		'pwm_bl\.ko' \
+		'phy-mtk-mipi-dsi-drv\.ko' \
+		'phy-mtk-dp\.ko' \
+		'mtk_dp\.ko'; do
+		if ! grep -qE "$req" <<< "$initrd_list"; then
+			die "Target initramfs is missing '$req' required for LUKS2 unlock on Ciri."
+		fi
+	done
+
+	if [[ -e "$MNT/usr/bin/clevis-decrypt-tpm2" ]]; then
+		for req in \
+			'clevis-decrypt-tpm2' \
+			'clevis-pin-tpm2' \
+			'tpm2_unseal' \
+			'libtss2-tcti-device\.so'; do
+			if ! grep -qE "$req" <<< "$initrd_list"; then
+				die "Target initramfs is missing '$req' required for Clevis TPM2 unlock on Ciri."
+			fi
+		done
+	fi
+
+	rm -rf "$MNT/tmp/initrd-check"
+	chroot "$MNT" /usr/bin/env -i \
+		PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		unmkinitramfs "/boot/initrd.img-$KREL" /tmp/initrd-check
+	crypttab_in_initrd=$(find "$MNT/tmp/initrd-check" -path '*/cryptroot/crypttab' -type f | head -n 1 || true)
+	if [[ -z "$crypttab_in_initrd" ]] || ! grep -q "UUID=$LUKS_UUID" "$crypttab_in_initrd"; then
+		rm -rf "$MNT/tmp/initrd-check"
+		die "Target initramfs cryptroot/crypttab does not contain UUID=$LUKS_UUID."
+	fi
+	rm -rf "$MNT/tmp/initrd-check"
+fi
+
+# 4. Pack, sign, verify, and flash Depthcharge FIT image to KERN-A
+log "Packing and signing Depthcharge FIT image for $PART_KERN"
+TMP_FIT=$(mktemp -d /tmp/ciri-emmc-update-fit.XXXXXX)
+lz4 -z -9 -f "$MNT/boot/vmlinuz-$KREL" "$TMP_FIT/Image.lz4"
+
+shopt -s nullglob
+TGT_DTBS=("$MNT/usr/lib/linux-image-$KREL/mediatek"/mt8188-geralt-ciri-sku*.dtb)
+shopt -u nullglob
+[[ "${#TGT_DTBS[@]}" -gt 0 ]] || die "No Ciri DTBs found in target $MNT/usr/lib/linux-image-$KREL/mediatek"
+
+dtb_args=()
+for dtb in "${TGT_DTBS[@]}"; do
+	dtb_args+=(-b "$dtb")
+done
+
+mkimage -f auto -A arm64 -T kernel -O linux -C lz4 \
+	-n "Debian Ciri ($KREL)" \
+	-i "$MNT/boot/initrd.img-$KREL" \
+	"${dtb_args[@]}" \
+	-d "$TMP_FIT/Image.lz4" \
+	"$TMP_FIT/depthcharge.fit"
+
+for node in $(fdtget -l "$TMP_FIT/depthcharge.fit" /images); do
+	if [[ "$(fdtget "$TMP_FIT/depthcharge.fit" "/images/$node" type 2>/dev/null || true)" == "kernel" ]]; then
+		fdtput -t s "$TMP_FIT/depthcharge.fit" "/images/$node" type kernel_noload
+	fi
+done
+if [[ "${#TGT_DTBS[@]}" -gt 1 ]]; then
+	fdtput -d "$TMP_FIT/depthcharge.fit" /configurations default
+fi
+
+printf '%s\n' "$CMDLINE" > "$TMP_FIT/cmdline.txt"
+dd if=/dev/zero of="$TMP_FIT/empty.bin" bs=512 count=1 status=none
+
+futility vbutil_kernel \
+	--pack "$TMP_FIT/vmlinuz.kpart" \
+	--version 1 \
+	--arch aarch64 \
+	--vmlinuz "$TMP_FIT/depthcharge.fit" \
+	--config "$TMP_FIT/cmdline.txt" \
+	--bootloader "$TMP_FIT/empty.bin" \
+	--keyblock "$KEYBLOCK" \
+	--signprivate "$SIGNPRIV"
+
+futility vbutil_kernel --verify "$TMP_FIT/vmlinuz.kpart"
+
+kpart_bytes=$(stat -c %s "$TMP_FIT/vmlinuz.kpart")
+kern_max_bytes=$(blockdev --getsize64 "$PART_KERN")
+if [[ "$kpart_bytes" -gt "$kern_max_bytes" ]]; then
+	die "Signed kernel image ($kpart_bytes bytes) exceeds $PART_KERN size ($kern_max_bytes bytes)."
+fi
+
+log "Flashing signed kernel image ($((kpart_bytes / 1024 / 1024)) MiB) to $PART_KERN"
+dd if="$TMP_FIT/vmlinuz.kpart" of="$PART_KERN" bs=4M conv=fsync
+
+# Cleanly unmount and close target mapping
+for sub in run sys proc dev/pts dev; do
+	mountpoint -q "$MNT/$sub" && umount "$MNT/$sub"
+done
+sync
+umount "$MNT"
+rmdir "$MNT"
+MNT=""
+
+if [[ "$TARGET_LUKS" -eq 1 ]]; then
+	udevadm settle 2>/dev/null || true
+	cryptsetup close "$TARGET_MAPPER"
+	TARGET_MAPPER=""
+fi
+sync
+
+log "Update of $TARGET_REAL complete!"
+cat <<DONE
+
+Next steps:
+  1. Shut down: sudo poweroff
+  2. Unplug the USB drive.
+  3. Power on in Developer Mode and select "Boot from internal disk".
+  4. Verify the updated kernel is active with: uname -r
+DONE
+EOF
+chmod 755 "$MNT/usr/local/sbin/ciri-update-emmc"
 
 # Clean APT cache and temporary chroot files
 run_chroot apt-get clean

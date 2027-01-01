@@ -5,13 +5,13 @@ Standalone builder for a bootable USB disk image for **Google Ciri / Lenovo Chro
 Runs on an **amd64 Fedora** host.
 
 ## What It Includes
-- Latest `mkopec/linux` (`ciri-full`) kernel cross-compiled with [`ciri.config`](ciri.config) (built-in USB boot, Himax touchscreen/panel, Panfrost/MTK DRM, SOF audio, video decode, MT7921 Wi-Fi/BT, ISP 7.1 camsys + camera sensors, DMA-BUF heaps/`udmabuf` for Software ISP, built-in MT6397 PMIC RTC)
+- Latest `mkopec/linux` (`ciri-full`) kernel cross-compiled with [`ciri.config`](ciri.config) (built-in USB boot, Himax touchscreen/panel, Panfrost/MTK DRM, SOF audio, video decode, MT7921 Wi-Fi/BT, ISP 7.1 camsys + camera sensors, DMA-BUF heaps/`udmabuf` for Software ISP, Cuttlefish/Ika virtualization support with KVM, `vsock`/`vhost-vsock`, `vhost-net`, `vhci-hcd`, and `nftables` NAT, built-in MT6397 PMIC RTC)
 - Multi-SKU Depthcharge FIT image (`mt8188-geralt-ciri-sku0` through `sku7`), LZ4-compressed and signed with vboot devkeys
 - ChromeOS-only firmware extracted from Google's recovery image via `ciri-mainline`'s `ciri-firmware-update` (`himax_i2chid_1002/1003/1004.bin`, `mediatek/mt8188/scp-dual.img`, `mediatek/mt8188/scp.img` → `scp_c0.img` for SCP core 0, and `dsm_param.bin` for MAX98390 hardware DSM speaker tuning)
 - ChromeOS Waves MaxxAudio SOF DSP audio stack (`ciri/sof-mt8188.ri`, `ciri/sof-mt8188.tplg`, `/opt/waves/ciri.rt5682/*.bin`, UCM2 `cset-tlv` loading in `HiFi.conf`) plus a system-wide PipeWire Smart Filter (`/usr/share/pipewire/pipewire.conf.d/60-ciri-speaker-ceiling.conf`) applying ChromeOS's `-9.8 dB` pre-Waves speaker ceiling
 - Patched `libcamera` `v0.4.0` ([`patches/libcamera-mtk-cam-ciri.patch`](patches/libcamera-mtk-cam-ciri.patch)) enabling the `simple` pipeline handler + Software ISP for `mtk-cam`, Bayer bit-depth filtering, and `gc05a2`/`gc08a3` gain model fixes, installed under `/usr/local` with `ldconfig` precedence
 - `ciri-support` configuration package built from `MAINLINE_REPO`
-- Debian `trixie` (`arm64`) with `gnome-core`, `gdm3`, `systemd-timesyncd`, `NetworkManager`, PipeWire/WirePlumber, `libspa-0.2-libcamera`, `gstreamer1.0-libcamera`, `libcamera-tools`, DMA-BUF heap module loading/udev rules, Mesa/Vulkan, `firmware-mediatek`, `v4l-utils`, optional LUKS2 root encryption (`--luks`), first-boot root auto-grow (`ciri-grow-rootfs.service`), `/usr/local/sbin/ciri-install-emmc`, and `/usr/local/sbin/ciri-update-kpart`
+- Debian `trixie` (`arm64`) with `gnome-core`, `gdm3`, `systemd-timesyncd`, `NetworkManager`, PipeWire/WirePlumber, `libspa-0.2-libcamera`, `gstreamer1.0-libcamera`, `libcamera-tools`, DMA-BUF heap module loading/udev rules, Mesa/Vulkan, `firmware-mediatek`, `v4l-utils`, optional LUKS2 root encryption (`--luks`), first-boot root auto-grow (`ciri-grow-rootfs.service`), `/usr/local/sbin/ciri-install-emmc`, `/usr/local/sbin/ciri-update-emmc`, and `/usr/local/sbin/ciri-update-kpart`
 
 ## Usage
 
@@ -112,6 +112,21 @@ After completion:
 1. Run `sudo poweroff`, power on in Developer Mode, and select **Boot from internal disk**.
 2. Stay in Developer Mode (switching back to Secure Mode refuses devkey-signed kernels and clears the TPM).
 3. If using LUKS2, run `sudo ciri-enroll-tpm` after booting from eMMC to enroll TPM2 auto-unlock for the new eMMC container.
+
+### Updating an Existing eMMC Install from USB
+
+When booted from a newer USB image, update an existing internal eMMC install (`/dev/mmcblk0`) in place—without wiping `/home`, installed packages, `/etc/fstab`, `/etc/crypttab`, UUIDs, or LUKS/TPM2 bindings—using:
+
+```sh
+sudo ciri-update-emmc
+```
+
+This syncs the running USB system's kernel, DTBs, modules, ChromeOS/Waves firmware, patched `libcamera`, and Ciri helpers/hooks/configs onto the eMMC rootfs, regenerates the initramfs, and flashes the newly signed FIT kernel to `/dev/mmcblk0p1`. Useful flags:
+
+- `--kernel-only` — update only the kernel, DTBs, modules, initramfs, and `KERN-A`
+- `--prune-old-kernels` — remove older `/boot`, `/lib/modules`, and `/usr/lib/linux-image-*` entries not matching the running kernel
+
+Works for both unencrypted and LUKS2-encrypted eMMC installs (automatically attempts Clevis TPM2 unlock when enrolled, or accepts `--luks-password` / `--luks-password-file` / interactive prompt).
 
 ## License
 
